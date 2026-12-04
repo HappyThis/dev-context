@@ -1,0 +1,5 @@
+{
+  "identifier": "window-controls",
+  "windows": ["main"],
+  "permissions": ["core:window:allow-start-dragging"]
+}

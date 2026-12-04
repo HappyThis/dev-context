@@ -15,3 +15,4 @@ CREATE INDEX IF NOT EXISTS runs_project ON runs(project,created DESC);
 CREATE TABLE IF NOT EXISTS reviewers(project uuid REFERENCES projects, account uuid REFERENCES accounts, PRIMARY KEY(project,account));
 CREATE TABLE IF NOT EXISTS device_codes(device_hash text PRIMARY KEY,user_code text UNIQUE NOT NULL,expires timestamptz NOT NULL,account uuid REFERENCES accounts);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS skill_sha256 text;
+ALTER TABLE reviewers ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'approve' CHECK (role IN ('none','review','approve'));

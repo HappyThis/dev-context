@@ -12,6 +12,8 @@ use tauri::{
 use tauri_plugin_updater::UpdaterExt;
 
 struct Service(Mutex<Option<Child>>);
+#[derive(Default)]
+struct AuthorizationPage(Mutex<Option<reqwest::Url>>);
 fn spawn_gateway() -> std::io::Result<Child> {
     let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "devcontext-gateway.exe"
@@ -39,8 +41,8 @@ async fn status() -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn pair_device() -> Result<Value, String> {
-    reqwest::Client::new()
+async fn pair_device(page: State<'_, AuthorizationPage>) -> Result<Value, String> {
+    let mut device: Value = reqwest::Client::new()
         .post(endpoint("pair"))
         .json(&serde_json::json!({}))
         .send()
@@ -50,7 +52,28 @@ async fn pair_device() -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .json()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let url = reqwest::Url::parse(device["url"].as_str().ok_or("缺少授权地址")?)
+        .map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.path() != "/user/"
+        || !url.fragment().is_some_and(|f| f.starts_with("device/"))
+    {
+        return Err("无效的设备授权地址".into());
+    }
+    *page.0.lock().map_err(|_| "授权地址不可用")? = Some(url.clone());
+    device["opened"] = Value::Bool(open::that(url.as_str()).is_ok());
+    Ok(device)
+}
+#[tauri::command]
+fn reopen_authorization(page: State<'_, AuthorizationPage>) -> Result<(), String> {
+    let url = page
+        .0
+        .lock()
+        .map_err(|_| "授权地址不可用")?
+        .clone()
+        .ok_or("请重新申请授权")?;
+    open::that(url.as_str()).map_err(|e| e.to_string())
 }
 #[tauri::command]
 async fn login(email: String, password: String) -> Result<(), String> {
@@ -142,6 +165,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            app.manage(AuthorizationPage::default());
             app.manage(Service(Mutex::new(Some(spawn_gateway()?))));
             let show = MenuItem::with_id(app, "show", "打开 Gateway", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出 Gateway", true, None::<&str>)?;
@@ -170,6 +194,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             pair_device,
+            reopen_authorization,
             status,
             login,
             check_update,

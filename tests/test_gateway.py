@@ -38,10 +38,17 @@ def test_offline_replay_and_multiroot(tmp_path):
         pytest.skip("Build the Rust Gateway before testing IPC")
     captures = []
     online = threading.Event()
+    revoked = threading.Event()
 
     class Backend(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            assert self.path == "/api/me"
+            assert self.headers["Authorization"] == "Bearer test-token"
+            self.send_response(401 if revoked.is_set() else 200 if online.is_set() else 503)
+            self.end_headers()
 
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -104,14 +111,15 @@ def test_offline_replay_and_multiroot(tmp_path):
         wait_for(lambda: httpx.get(endpoint + "/status").is_success)
         return p
 
-    def hook():
+    def hook(session="session", cwd=None):
         subprocess.run(
             [str(binary), "hook"],
             env=env,
             text=True,
             input=json.dumps(
                 {
-                    "session_id": "session",
+                    "session_id": session,
+                    "cwd": str(cwd or tmp_path / "notes"),
                     "turn_id": "turn",
                     "hook_event_name": "UserPromptSubmit",
                     "prompt": "synthetic",
@@ -137,6 +145,16 @@ def test_offline_replay_and_multiroot(tmp_path):
         assert len(captures) == 1 and len(captures[0]["remotes"]) == 2
         assert len(httpx.get(endpoint + "/status").json()["repositories"]) == 2
         assert httpx.post(endpoint + "/capture", json={}).status_code == 403
+        hook("unmapped-thread", tmp_path / "orders")
+        wait_for(lambda: len(captures) == 2)
+        assert len(captures[1]["remotes"]) == 1 and "orders" in captures[1]["remotes"][0]
+        hook("unmapped-no-git", tmp_path / "notes")
+        assert len(httpx.get(endpoint + "/status").json()["activity"]) == 2
+        online.clear()
+        wait_for(lambda: httpx.get(endpoint + "/status").json()["backend_unavailable"])
+        assert httpx.get(endpoint + "/status").json()["email"] == "local@example.test"
+        revoked.set()
+        wait_for(lambda: httpx.get(endpoint + "/status").json()["email"] is None)
     finally:
         p.terminate()
         p.wait(timeout=5)

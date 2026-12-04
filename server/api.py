@@ -2,6 +2,7 @@ import json
 import os
 import secrets
 from contextlib import asynccontextmanager
+from typing import Literal
 from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
@@ -44,6 +45,14 @@ async def lifespan(app):
 
 
 api = FastAPI(title="DevContext", lifespan=lifespan)
+
+
+@api.middleware("http")
+async def private_api_responses(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def user(request: Request):
@@ -290,12 +299,39 @@ def ingest(e: Event, u=Depends(customer)):
         return record
 
 
-def require_reviewer(c, project, user):
-    rows = c.execute(
-        "SELECT account FROM reviewers WHERE project=%s", (project,)
-    ).fetchall()
-    if rows and all(row["account"] != user["id"] for row in rows):
-        raise HTTPException(403, "此知识库仅指定审批人可发布")
+ACCESS_LEVEL = {"none": 0, "read": 1, "review": 2, "approve": 3}
+ACCESS_MESSAGE = {
+    "read": "你没有这个知识库的阅读权限，请联系平台管理员。",
+    "review": "你没有查看变更内容的权限，请联系平台管理员授予审阅权限。",
+    "approve": "你没有审批发布权限，请联系平台管理员。",
+}
+
+
+def require_access(c, project, actor, minimum):
+    row = c.execute(
+        "SELECT role FROM reviewers WHERE project=%s AND account=%s", (project, actor)
+    ).fetchone()
+    if ACCESS_LEVEL[row["role"] if row else "read"] < ACCESS_LEVEL[minimum]:
+        raise HTTPException(403, ACCESS_MESSAGE[minimum])
+
+
+class AccessChanges(BaseModel):
+    roles: dict[UUID, Literal["none", "read", "review", "approve"]]
+
+
+@api.put("/api/orgs/{org}/projects/{id}/access")
+def set_access(org: UUID, id: UUID, body: AccessChanges, u=Depends(admin)):
+    with connect() as c:
+        scoped(c, id, org, True)
+        for account, role in body.roles.items():
+            if not c.execute("SELECT id FROM accounts WHERE id=%s AND org=%s AND enabled FOR SHARE", (account, org)).fetchone():
+                raise HTTPException(422, "请为本组织已启用的成员设置权限")
+            if role == "read":
+                c.execute("DELETE FROM reviewers WHERE project=%s AND account=%s", (id, account))
+            else:
+                c.execute("""INSERT INTO reviewers(project,account,role) VALUES(%s,%s,%s)
+                    ON CONFLICT(project,account) DO UPDATE SET role=excluded.role""", (id, account, role))
+    return {"saved": True}
 
 
 class Reviewers(BaseModel):
@@ -307,13 +343,18 @@ def reviewers(org: UUID, id: UUID, body: Reviewers, u=Depends(admin)):
     with connect() as c:
         scoped(c, id, org, True)
         for account in set(body.accounts):
-            if not c.execute(
-                "SELECT id FROM accounts WHERE id=%s AND org=%s", (account, org)
-            ).fetchone():
+            member = c.execute(
+                """SELECT enabled, EXISTS(SELECT 1 FROM reviewers WHERE project=%s AND account=a.id) AS assigned
+                   FROM accounts a WHERE a.id=%s AND a.org=%s FOR SHARE""",
+                (id, account, org),
+            ).fetchone()
+            if not member:
                 raise HTTPException(422, "账号不属于该组织")
-        c.execute("DELETE FROM reviewers WHERE project=%s", (id,))
+            if not member["enabled"] and not member["assigned"]:
+                raise HTTPException(422, "该账号已停用，请重新选择审批人")
+        c.execute("DELETE FROM reviewers WHERE project=%s AND role='approve'", (id,))
         for account in set(body.accounts):
-            c.execute("INSERT INTO reviewers VALUES(%s,%s)", (id, account))
+            c.execute("""INSERT INTO reviewers(project,account) VALUES(%s,%s) ON CONFLICT(project,account) DO UPDATE SET role='approve'""", (id, account))
     return {"accounts": body.accounts}
 
 
@@ -321,22 +362,33 @@ def reviewers(org: UUID, id: UUID, body: Reviewers, u=Depends(admin)):
 def org_libraries(org: UUID, u=Depends(admin)):
     with connect() as c:
         return c.execute(
-            """SELECT p.id,p.remote,ARRAY(SELECT account FROM reviewers WHERE project=p.id) AS reviewers
+            """SELECT p.id,p.remote,ARRAY(SELECT account FROM reviewers WHERE project=p.id AND role='approve') AS reviewers,
+            COALESCE((SELECT jsonb_object_agg(account,role) FROM reviewers WHERE project=p.id),'{}'::jsonb) AS roles
             FROM projects p WHERE p.org=%s ORDER BY p.remote""",
             (org,),
         ).fetchall()
+
+
+@api.get("/api/orgs/{org}/libraries/{id}/knowledge")
+def admin_knowledge(org: UUID, id: UUID, u=Depends(admin)):
+    with connect() as c:
+        project = scoped(c, id, org)
+    return {"remote": project["remote"], "files": files_at(id, project["head"])}
 
 
 @api.get("/api/projects")
 def projects(u=Depends(customer)):
     with connect() as c:
         return c.execute(
-            """SELECT p.id,p.remote,p.current_run,p.head,
-      (NOT EXISTS(SELECT 1 FROM reviewers WHERE project=p.id)
-       OR EXISTS(SELECT 1 FROM reviewers WHERE project=p.id AND account=%s)) AS can_approve,
-      (SELECT id FROM runs WHERE project=p.id AND kind='analysis' AND status IN ('running','queued') ORDER BY created DESC LIMIT 1) AS active_run,
-      CASE WHEN r.status='ready' THEN jsonb_array_length(r.suggestions) ELSE 0 END AS pending
-      FROM projects p LEFT JOIN runs r ON r.id=p.current_run WHERE p.org=%s ORDER BY pending DESC,p.remote""",
+            """SELECT p.id,p.remote,coalesce(assignment.role,'read') AS access,
+      CASE WHEN assignment.role IN ('review','approve') THEN p.current_run END AS current_run,
+      p.head,
+      (assignment.role IS NOT DISTINCT FROM 'approve') AS can_approve,
+      (SELECT id FROM runs WHERE assignment.role IN ('review','approve') AND project=p.id AND kind='analysis' AND status IN ('running','queued') ORDER BY created DESC LIMIT 1) AS active_run,
+      CASE WHEN r.status='ready' AND assignment.role='approve' THEN jsonb_array_length(r.suggestions) ELSE 0 END AS pending
+      FROM projects p LEFT JOIN runs r ON r.id=p.current_run
+      LEFT JOIN reviewers assignment ON assignment.project=p.id AND assignment.account=%s
+      WHERE p.org=%s AND assignment.role IS DISTINCT FROM 'none' ORDER BY pending DESC,p.remote""",
             (u["id"], u["org"]),
         ).fetchall()
 
@@ -345,6 +397,7 @@ def projects(u=Depends(customer)):
 def knowledge(id: UUID, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"])
+        require_access(c, id, u["id"], "read")
     return {"head": p["head"], "files": files_at(id, p["head"])}
 
 
@@ -360,6 +413,8 @@ def search(repository: str, q: str = "", u=Depends(customer)):
         p = c.execute(
             "SELECT * FROM projects WHERE org=%s AND remote=%s", (u["org"], remote)
         ).fetchone()
+        if p:
+            require_access(c, p["id"], u["id"], "read")
     if not p:
         return []
     return [
@@ -373,6 +428,7 @@ def search(repository: str, q: str = "", u=Depends(customer)):
 def analyze(id: UUID, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"], True)
+        require_access(c, id, u["id"], "review")
         end = coverage(c, p)
         if end <= p["cursor"]:
             raise HTTPException(409, "没有待分析的增量")
@@ -392,6 +448,7 @@ def scoped_run(c, run, org, actor):
     ).fetchone()
     if not row or (row["kind"] == "chat" and row["actor"] != actor):
         raise HTTPException(404)
+    require_access(c, row["project"], actor, "review")
     return row
 
 
@@ -440,7 +497,7 @@ def approve(run: UUID, body: Decision, u=Depends(customer)):
     with connect() as c:
         r = scoped_run(c, run, u["org"], u["id"])
         p = scoped(c, r["project"], u["org"], True)
-        require_reviewer(c, p["id"], u)
+        require_access(c, p["id"], u["id"], "approve")
         r = scoped_run(c, run, u["org"], u["id"])
         chosen = sorted(set(body.accepted))
         if r["status"] == "approved" and r["accepted"] == chosen:
@@ -531,7 +588,7 @@ def save_document(id: UUID, body: Document, u=Depends(customer)):
         raise HTTPException(422, "无效的 Markdown 路径")
     with connect() as c:
         p = scoped(c, id, u["org"], True)
-        require_reviewer(c, id, u)
+        require_access(c, id, u["id"], "approve")
         if body.baseline != p["head"]:
             raise HTTPException(409, "知识版本已更新，请重新核对草稿")
         changes = {body.path: body.markdown}
@@ -557,6 +614,7 @@ def chat(id: UUID, body: ChatInput, u=Depends(customer)):
         raise HTTPException(422, "无效的 Markdown 路径")
     with connect() as c:
         p = scoped(c, id, u["org"], True)
+        require_access(c, id, u["id"], "review")
         if body.baseline != p["head"]:
             raise HTTPException(409, "知识版本已更新")
         if c.execute(
@@ -588,6 +646,7 @@ def chat(id: UUID, body: ChatInput, u=Depends(customer)):
 def conversation(id: UUID, u=Depends(customer)):
     with connect() as c:
         scoped(c, id, u["org"])
+        require_access(c, id, u["id"], "review")
         return c.execute(
             "SELECT id,request,reply,status FROM runs WHERE project=%s AND actor=%s AND kind='chat' ORDER BY created",
             (id, u["id"]),
@@ -614,7 +673,11 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
             except HTTPException:
                 return
             with connect() as c:
-                r = scoped_run(c, run, account["org"], account["id"])
+                try:
+                    r = scoped_run(c, run, account["org"], account["id"])
+                except HTTPException:
+                    yield "event: access-revoked\ndata: {}\n\n"
+                    return
                 rows = c.execute(
                     "SELECT seq,body FROM run_events WHERE run=%s AND seq>%s ORDER BY seq LIMIT 100",
                     (run, cursor),
@@ -666,4 +729,6 @@ def application_page():
 def shared_style(name: str):
     if name not in {"app-shell.css", "style.css"}:
         raise HTTPException(404)
+    if name == "app-shell.css":
+        return FileResponse(ROOT / "apps/gateway/ui/app-shell.css")
     return FileResponse(ROOT / name)

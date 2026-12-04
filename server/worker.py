@@ -103,9 +103,22 @@ def run_agent(run):
                 "SELECT * FROM projects WHERE id=%s", (run["project"],)
             ).fetchone()
             org = project["org"]
+            libraries = c.execute("SELECT id,remote,head FROM projects WHERE org=%s", (org,)).fetchall()
+            evidence_projects = [lib["id"] for lib in libraries]
+            if run["actor"] is not None:
+                permissions = {row["project"]: row["role"] for row in c.execute(
+                    """SELECT r.project,r.role FROM reviewers r JOIN accounts a ON a.id=r.account
+                       WHERE a.org=%s AND a.id=%s AND a.enabled""", (org, run["actor"])
+                ).fetchall()}
+                evidence_projects = [pid for pid, role in permissions.items() if role in ("review", "approve")]
+                if project["id"] not in evidence_projects:
+                    raise ValueError("项目审阅权限已撤销")
+                libraries = [lib for lib in libraries if permissions.get(lib["id"]) != "none"]
             events = c.execute(
-                "SELECT * FROM events WHERE org=%s AND seq<=%s ORDER BY seq",
-                (org, run["end_seq"]),
+                """SELECT e.* FROM events e WHERE e.org=%s AND e.seq<=%s
+                   AND (%s OR EXISTS (SELECT 1 FROM event_projects ep WHERE ep.seq=e.seq
+                                      AND ep.project=ANY(%s::uuid[]))) ORDER BY e.seq""",
+                (org, run["end_seq"], run["actor"] is None, evidence_projects),
             ).fetchall()
             increment = c.execute(
                 "SELECT seq FROM event_projects WHERE project=%s AND seq>%s AND seq<=%s ORDER BY seq",
@@ -115,25 +128,23 @@ def run_agent(run):
                 increment = [e for e in events if e["seq"] > run["start_seq"]]
             history = c.execute(
                 """SELECT r.project,r.baseline,r.suggestions,r.accepted FROM runs r JOIN projects p ON r.project=p.id
-                WHERE p.org=%s AND r.status='approved' ORDER BY r.created""",
-                (org,),
+                WHERE p.org=%s AND p.id=ANY(%s::uuid[]) AND r.status='approved' ORDER BY r.created""",
+                (org, evidence_projects),
             ).fetchall()
             corrections = c.execute(
                 """SELECT r.project,r.request->>'message' AS user_input,r.request->>'path' AS file FROM runs r
-                JOIN projects p ON p.id=r.project WHERE p.org=%s AND r.kind='chat' AND r.created<=%s ORDER BY r.created""",
-                (org, run["created"]),
+                JOIN projects p ON p.id=r.project WHERE p.org=%s AND p.id=ANY(%s::uuid[]) AND r.kind='chat' AND r.created<=%s
+                   AND (%s OR r.actor=%s) ORDER BY r.created""",
+                (org, evidence_projects, run["created"], run["actor"] is None, run["actor"]),
             ).fetchall()
             write_json(work / "developer-inputs.json", corrections)
             analysis_events = c.execute(
                 """SELECT r.id AS run,r.project,r.skill_sha256,r.baseline,r.status,e.seq,
               e.body->>'type' AS event_type,e.body->>'action' AS action FROM runs r JOIN projects p ON p.id=r.project
-              JOIN run_events e ON e.run=r.id WHERE p.org=%s AND r.kind='analysis' AND r.created<%s ORDER BY e.seq""",
-                (org, run["created"]),
+              JOIN run_events e ON e.run=r.id WHERE p.org=%s AND p.id=ANY(%s::uuid[]) AND r.kind='analysis' AND r.created<%s ORDER BY e.seq""",
+                (org, evidence_projects, run["created"]),
             ).fetchall()
             write_json(work / "analysis-events.json", analysis_events)
-            libraries = c.execute(
-                "SELECT id,remote,head FROM projects WHERE org=%s", (org,)
-            ).fetchall()
             if run["kind"] == "chat":
                 messages = c.execute(
                     """SELECT request,reply FROM runs WHERE project=%s AND actor=%s AND kind='chat'

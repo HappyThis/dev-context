@@ -1,0 +1,13 @@
+{
+  "app": {
+    "windows": [{
+      "title": "DevContext Gateway",
+      "width": 860,
+      "height": 580,
+      "minWidth": 500,
+      "minHeight": 460,
+      "titleBarStyle": "Overlay",
+      "hiddenTitle": true
+    }]
+  }
+}

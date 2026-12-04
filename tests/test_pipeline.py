@@ -42,11 +42,20 @@ def tenant(cl, admin, name):
     return org, auth(cl, email, r.json()["initial_password"])
 
 
+def assign_reviewer(cl, admin, org, project, user):
+    account = cl.get("/api/me", headers=user).json()["id"]
+    cl.put(
+        f"/api/orgs/{org}/projects/{project}/reviewers",
+        headers=admin,
+        json={"accounts": [account]},
+    ).raise_for_status()
+
+
 def test_trace_review_publish_and_isolation(client):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
     org, user = tenant(cl, admin, "first")
-    _, other = tenant(cl, admin, "second")
+    other_org, other = tenant(cl, admin, "second")
     remotes = [
         "git@example.com:demo/a.git",
         "https://example.com/demo/b.git",
@@ -68,6 +77,12 @@ def test_trace_review_publish_and_isolation(client):
     assert cl.get(endpoint + "/knowledge", headers=other).status_code == 404
     assert cl.post("/api/orgs", headers=user, json={"name": "no"}).status_code == 403
     make_run = lambda: cl.post(endpoint + "/analyze", headers=user).json()["id"]
+    assert cl.post(endpoint + "/analyze", headers=user).status_code == 403
+    account = cl.get("/api/me", headers=user).json()["id"]
+    access = f"/api/orgs/{org}/projects/{project}/access"
+    def set_role(role):
+        cl.put(access, headers=admin, json={"roles": {account: role}}).raise_for_status()
+    set_role("review")
     old = make_run()
     new = make_run()
     item = dict(
@@ -81,6 +96,23 @@ def test_trace_review_publish_and_isolation(client):
     )
     for _ in (old, new):
         assert worker.once(lambda r: [item])
+    assert cl.post("/api/runs/" + new + "/approve", headers=user, json={"accepted": [0]}).status_code == 403
+    run_url = "/api/runs/" + new
+    assert cl.get(run_url, headers=user).json()["suggestions"] == [item]
+    for role in ["none", "read"]:
+        set_role(role)
+        for suffix in ["", "/events", "/stream"]:
+            denied = cl.get(run_url + suffix, headers=user)
+            assert denied.status_code == 403 and "Keep order_id" not in denied.text
+        assert cl.get(endpoint + "/chat", headers=user).status_code == 403
+        assert cl.get(endpoint + "/knowledge", headers=user).status_code == (403 if role == "none" else 200)
+        assert cl.get("/api/search", headers=user, params={"repository": remotes[0]}).status_code == (403 if role == "none" else 200)
+        entries = [p for p in cl.get("/api/projects", headers=user).json() if p["id"] == project]
+        if role == "none":
+            assert not entries
+        else:
+            assert entries[0]["current_run"] is None and entries[0]["active_run"] is None and entries[0]["pending"] == 0
+    set_role("approve")
     assert cl.get("/api/runs/" + old, headers=user).json()["status"] == "superseded"
     assert (
         cl.post(
@@ -99,6 +131,10 @@ def test_trace_review_publish_and_isolation(client):
         ).json()[0]["text"]
         == item["markdown"]
     )
+    library = f"/api/orgs/{org}/libraries/{project}/knowledge"
+    assert cl.get(library, headers=admin).json()["files"]["api/compat.md"] == item["markdown"]
+    assert cl.get(library, headers=user).status_code == 403
+    assert cl.get(f"/api/orgs/{other_org}/libraries/{project}/knowledge", headers=admin).status_code == 404
     assert not cl.get(
         "/api/search", headers=other, params={"repository": remotes[0], "q": "Keep"}
     ).json()
@@ -120,6 +156,7 @@ def test_trace_review_publish_and_isolation(client):
         == item["markdown"]
     )
     env = next(p["id"] for p in projects if p["remote"] == "@environment")
+    assign_reviewer(cl, admin, org, env, user)
     assert cl.post(f"/api/projects/{env}/analyze", headers=user).status_code == 202
     account = cl.get("/api/me", headers=user).json()["id"]
     assert (
@@ -134,9 +171,10 @@ def test_trace_review_publish_and_isolation(client):
 def test_draft_chat_and_baseline_conflict(client):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
-    _, user = tenant(cl, admin, "chat")
+    org, user = tenant(cl, admin, "chat")
     project = cl.get("/api/projects", headers=user).json()[0]["id"]
     path = f"/api/projects/{project}"
+    assign_reviewer(cl, admin, org, project, user)
     draft = {"path": "network/vpn.md", "baseline": "", "markdown": "# draft"}
     run = cl.post(
         path + "/chat", headers=user, json=dict(draft, message="rename")
@@ -232,11 +270,15 @@ def test_device_code_and_reviewer_permissions(client):
         == 200
     )
 
+    cl.put(f"/api/orgs/{org}/projects/{project}/reviewers", headers=admin, json={"accounts": []}).raise_for_status()
+    assert not cl.get("/api/projects", headers=reviewer).json()[0]["can_approve"]
+    assert cl.put(f"/api/projects/{project}/file", headers=reviewer, json=doc).status_code == 403
+
 
 def test_approve_while_new_evidence_is_being_analyzed(client):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
-    _, u = tenant(cl, admin, "race")
+    org, u = tenant(cl, admin, "race")
     payload = {
         "remotes": ["git@example.test:demo/service.git"],
         "kind": "Stop",
@@ -251,6 +293,7 @@ def test_approve_while_new_evidence_is_being_analyzed(client):
         for p in cl.get("/api/projects", headers=u).json()
         if p["remote"] != "@environment"
     )
+    assign_reviewer(cl, admin, org, project, u)
     path = f"/api/projects/{project}/analyze"
     r = post(path, {}).json()["id"]
     worker.once(lambda _: [])

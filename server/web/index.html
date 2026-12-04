@@ -6,10 +6,10 @@
     <title>DevContext</title>
     <link rel="stylesheet" href="/assets/style.css" />
     <link rel="stylesheet" href="/assets/app-shell.css" />
-    <link rel="stylesheet" href="/console/live.css" />
-    <script defer src="/console/live.js"></script>
+    <link rel="stylesheet" href="/console/live.css?v=2bddc88a69bf" />
+    <script defer src="/console/live.js?v=6ae95beca9fa"></script>
   </head>
-  <body>
+  <body data-session-view="loading">
     <div class="app-shell">
       <aside class="app-rail">
         <div class="rail-brand">
@@ -22,7 +22,10 @@
       </aside>
       <div class="app-content">
         <header class="view-bar">
-          <h1 id="title">DevContext</h1>
+          <div class="view-heading">
+            <a id="detail-back" class="detail-back" hidden><i aria-hidden="true"></i></a>
+            <div><h1 id="title">DevContext</h1><small id="heading-context"></small></div>
+          </div>
           <span id="identity" class="session-account"></span>
         </header>
         <main id="main"></main>

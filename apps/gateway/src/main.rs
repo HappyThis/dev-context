@@ -28,6 +28,7 @@ struct App {
     backend: String,
     port: u16,
     local_token: String,
+    backend_unavailable: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shutdown: std::sync::Arc<tokio::sync::Notify>,
     client: reqwest::Client,
 }
@@ -47,6 +48,15 @@ impl App {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
+    }
+    fn check_auth_status(&self, status: StatusCode, token: &str) -> Result<()> {
+        if status == StatusCode::UNAUTHORIZED {
+            self.db()?.execute(
+                "DELETE FROM identity WHERE backend=?1 AND token=?2",
+                params![self.backend, token],
+            )?;
+        }
+        Ok(())
     }
     fn endpoint(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}/{}", self.port, path)
@@ -94,6 +104,7 @@ fn app() -> Result<App> {
             .unwrap_or_else(|_| "17867".into())
             .parse()?,
         shutdown: Default::default(),
+        backend_unavailable: Default::default(),
         local_token: c.query_row("SELECT v FROM settings WHERE k='ipc'", [], |r| r.get(0))?,
         client: reqwest::Client::builder()
             .no_proxy()
@@ -140,7 +151,7 @@ fn remote(path: &Path) -> Option<String> {
     url.set_fragment(None);
     Some(url.to_string())
 }
-fn session_roots(session: &str) -> Result<Vec<PathBuf>> {
+fn mapped_session_roots(session: &str) -> Result<Vec<PathBuf>> {
     let codex = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or(home()?.join(".codex"));
@@ -164,6 +175,22 @@ fn session_roots(session: &str) -> Result<Vec<PathBuf>> {
         .query_map([session], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(roots.into_iter().map(PathBuf::from).collect())
+}
+async fn event_roots(session: &str, body: &Value) -> Result<Vec<PathBuf>> {
+    let cwd = body["cwd"]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| p.is_absolute());
+    // A newly created desktop thread can acquire its multi-root mapping just after the hook.
+    for attempt in 0..=3 {
+        match mapped_session_roots(session) {
+            Ok(roots) if !roots.is_empty() => return Ok(roots),
+            Ok(_) if attempt < 3 => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(error) if cwd.is_none() => return Err(error),
+            _ => break,
+        }
+    }
+    Ok(cwd.into_iter().map(Path::to_path_buf).collect())
 }
 fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -312,7 +339,7 @@ async fn status(State(a): State<App>, h: HeaderMap) -> Response {
     let mut recent=db.prepare("SELECT kind,captured,delivered FROM activity WHERE backend=?1 AND org=?2 ORDER BY captured DESC,rowid DESC LIMIT 20").map_err(internal)?;
     let activity=recent.query_map(params![a.backend,org],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"time":r.get::<_,i64>(1)?,"delivered":r.get::<_,bool>(2)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
     Ok(Json(
-        json!({"email":identity.map(|v|v.0),"queued":count,"repositories":repositories,"activity":activity}),
+        json!({"email":identity.map(|v|v.0),"backend_unavailable":a.backend_unavailable.load(std::sync::atomic::Ordering::Relaxed),"queued":count,"repositories":repositories,"activity":activity}),
     ))
 }
 async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -327,15 +354,7 @@ async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) ->
     let kind = body["hook_event_name"]
         .as_str()
         .ok_or((StatusCode::BAD_REQUEST, "missing event name".into()))?;
-    let mut roots = session_roots(session).map_err(internal)?;
-    // Codex may persist the project link just after the first turn starts.
-    for _ in 0..3 {
-        if !roots.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        roots = session_roots(session).map_err(internal)?;
-    }
+    let roots = event_roots(session, &body).await.map_err(internal)?;
     let remotes: std::collections::BTreeSet<_> = roots.iter().filter_map(|p| remote(p)).collect();
     if remotes.is_empty() {
         return Ok(Json(
@@ -400,12 +419,7 @@ async fn flush(a: &App) -> Result<()> {
             .body(body)
             .send()
             .await?;
-        if r.status() == 401 {
-            a.db()?.execute(
-                "DELETE FROM identity WHERE backend=?1 AND token=?2",
-                params![a.backend, token],
-            )?;
-        }
+        a.check_auth_status(r.status(), &token)?;
         if r.status().is_success() {
             let mut db = a.db()?;
             let tx = db.transaction()?;
@@ -438,6 +452,7 @@ async fn search(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> 
         .send()
         .await
         .map_err(internal)?;
+    a.check_auth_status(r.status(), &token).map_err(internal)?;
     if !r.status().is_success() {
         return Err((r.status(), "knowledge lookup failed".into()));
     }
@@ -457,7 +472,7 @@ async fn initial_context(app: &App, body: &Value) -> Result<Value> {
         return Ok(json!({}));
     };
     let session = body["session_id"].as_str().ok_or("session id missing")?;
-    let roots = session_roots(session)?;
+    let roots = event_roots(session, body).await?;
     let mut repos: std::collections::BTreeSet<_> = roots.iter().filter_map(|p| remote(p)).collect();
     if repos.is_empty() {
         return Ok(json!({}));
@@ -507,11 +522,52 @@ async fn serve(a: App) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     });
+    let session = a.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Ok(Some((_, _, token))) = session.identity() {
+                let result = session
+                    .client
+                    .get(format!("{}/api/me", session.backend))
+                    .bearer_auth(&token)
+                    .send()
+                    .await;
+                session.backend_unavailable.store(
+                    result
+                        .as_ref()
+                        .map_or(true, |r| r.status().is_server_error()),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                if let Ok(response) = result {
+                    let _ = session.check_auth_status(response.status(), &token);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
     let signal = a.shutdown.clone();
     let router = Router::new()
         .route(
             "/",
             get(|| async { Html(include_str!("../ui/index.html")) }),
+        )
+        .route(
+            "/gateway.css",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/css")],
+                    include_str!("../ui/gateway.css"),
+                )
+            }),
+        )
+        .route(
+            "/app-shell.css",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/css")],
+                    include_str!("../ui/app-shell.css"),
+                )
+            }),
         )
         .route(
             "/gateway.js",

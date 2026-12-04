@@ -33,7 +33,7 @@ Ctrl+C 停止应用进程，`python3 dev.py db-stop` 停止开发数据库。三
    ```sh
    python3 scripts/install_plugin.py --binary apps/gateway/target/debug/devcontext-gateway
    ```
-   Windows 指定同目录的 `devcontext-gateway.exe`。使用独立的 `CODEX_HOME` 和 `DEVCONTEXT_DATA` 可以在测试配置内演练安装。安装后在 Codex 确认 Hooks 信任，开启新的本地项目会话。
+   Windows 指定同目录的 `devcontext-gateway.exe`。使用独立的 `CODEX_HOME` 和 `DEVCONTEXT_DATA` 可以在测试配置内演练安装。如果服务使用自定义数据目录，安装时传入同一目录的 `--gateway-home`。安装后在 Codex 确认 Hooks 信任，开启新的本地项目会话。采集从新事件开始；有项目映射时关联映射中的 Git 仓库，未映射时使用 Hook 工作目录的 Git 远程地址。
 4. 在挂载 Git 仓库的 Codex 项目中提出真实背景约束。Gateway 读取 Codex 本地项目索引中的会话归属与全部挂载目录，通过 Git 取得远端地址，去除凭据后生成快照。当前适配器依赖桌面版使用的 `threads.project_id` 和 `project_roots` 表。未知会话或缺少 Git 远程地址时不会根据目录名推断归属。
 5. 客户工作台选择项目并点击「立即分析」。查看事件进度和建议，勾选并提交。未勾选项计为反对。已发布文件能在项目知识页查看，也能通过插件的 `search_knowledge` 工具检索。
 6. 在项目知识页选择文件并发起对话，Worker 用同一份 Skill 和该用户在此项目的对话历史生成回复和可选的完整 Markdown 草稿。保存时校验基线，写入新的 Git 版本。
@@ -44,7 +44,7 @@ Ctrl+C 停止应用进程，`python3 dev.py db-stop` 停止开发数据库。三
 - **隔离分析。** Worker 每次启动新的临时 Codex 会话和工作目录，分析与用户对话分别保存。Skill 提供准入标准，Agent 自行决定检索历史的顺序。输入包括本组织的增量范围、历史轨迹、有效知识、归档版本、分析事件和历史决定。数据库保存每次运行用的 Skill 指纹、知识基线和覆盖范围。SSE 可以重放已保存的进度。
 - **模型运行方式。** 默认 Worker 为每个任务启动单独容器，容器仅挂载该组织的只读任务快照和本次结果目录；专用 MCP 工具可分页查询证据。先执行 `python3 dev.py runner-image` 构建镜像，再设置 `CODEX_API_KEY` 并运行 `python3 dev.py up`。本机登录模式使用 Codex 的只读沙箱，但子进程与宿主共用操作系统用户，仅用于可信本地联调。
 - **知识发布。** 知识正文保存在每个项目独立的 bare Git 仓库中，数据库中的提交指针决定生效版本。报告提交按项目加锁。旧基线、旧报告和重复提交分别处理；报告生成期间发生审批时，新分析从实际审过的轨迹截止点继续。空选也保存反对记录。手工发布同样检查基线与审批人权限。
-- **配置。** 自动分析周期默认 86400 秒，`DEVCONTEXT_ANALYSIS_INTERVAL=0` 关闭定时调度。开发默认容量为每个知识库 65536 字节，`DEVCONTEXT_KNOWLEDGE_BYTES` 可调整。首版默认组织成员可审批，管理 API 可为每个知识库指定审批账号。正式 HTTPS 部署需设置 `DEVCONTEXT_HTTPS=1` 并配置独立密钥、存储和备份。
+- **配置。** 自动分析周期默认 86400 秒，`DEVCONTEXT_ANALYSIS_INTERVAL=0` 关闭定时调度。开发默认容量为每个知识库 65536 字节，`DEVCONTEXT_KNOWLEDGE_BYTES` 可调整。管理员按知识库设置成员的无访问、只读知识、审阅变更或审批发布权限。同组织成员默认只能阅读和检索已发布知识，审阅权限开放分析、项目对话与建议依据，审批发布权限另可提交决定及保存文件。正式 HTTPS 部署需设置 `DEVCONTEXT_HTTPS=1` 并配置独立密钥、存储和备份。
 - **共享环境知识。** 新建组织时创建 `@environment`。其分析可以阅读组织所有项目的证据；项目知识则从挂载关联取增量范围。SessionStart 会尝试载入环境索引和仓库知识描述，已发布文件按需检索。
 
 ## 构建桌面端
