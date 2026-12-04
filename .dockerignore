@@ -1,0 +1,9 @@
+**
+!pyproject.toml
+!uv.lock
+!apps/gateway/ui/app-shell.css
+!server/
+!server/**
+!analysis/
+!analysis/**
+**/__pycache__/

@@ -1,21 +1,16 @@
-import { $, api, esc, notice, session } from "./shared/ui.js";
+import { $, api, consoleScope, esc, notice, session } from "./shared/ui.js";
 import { loginView } from "./shared/login.js";
 
-const admin = location.pathname.startsWith("/admin");
+const admin = consoleScope === "admin";
 const screen = admin ? await import("./admin/organizations.js") : await import("./customer/projects.js");
 
 async function render() {
   const view = ++session.view;
   screen.resetView();
   const me = session.account;
-  if (me) {
-    const isPlatformAdmin = me.org === null;
-    if (admin !== isPlatformAdmin) {
-      location.replace(isPlatformAdmin ? "/admin/" : "/user/");
-      return;
-    }
+  if (me && !admin) {
     const onboardingKey = "dc.live.onboarded." + me.id;
-    if (!isPlatformAdmin && !location.hash && !localStorage.getItem(onboardingKey)) {
+    if (!location.hash && !localStorage.getItem(onboardingKey)) {
       localStorage.setItem(onboardingKey, "1");
       history.replaceState(null, "", "#setup");
     }

@@ -20,7 +20,26 @@ market = (
 )
 plugin = market / "integrations/codex"
 shutil.copytree(root / "integrations/codex", plugin, dirs_exist_ok=True)
-shutil.copytree(root / ".agents", market / ".agents", dirs_exist_ok=True)
+manifest = market / ".agents/plugins/marketplace.json"
+manifest.parent.mkdir(parents=True, exist_ok=True)
+manifest.write_text(
+    json.dumps(
+        {
+            "name": "devcontext",
+            "interface": {"displayName": "DevContext"},
+            "plugins": [
+                {
+                    "name": "devcontext",
+                    "source": {"source": "local", "path": "./integrations/codex"},
+                    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                    "category": "Developer Tools",
+                }
+            ],
+        },
+        indent=2,
+    ) + "\n",
+    encoding="utf-8",
+)
 client_env = {}
 if args.gateway_home:
     client_env["DEVCONTEXT_GATEWAY_HOME"] = str(args.gateway_home.expanduser().resolve())

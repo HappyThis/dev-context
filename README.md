@@ -2,17 +2,33 @@
 
 DevContext 从 Codex 开发会话提取值得复用的项目知识。一个 Codex 项目可以挂载多个 Git 仓库，每个事件在所属组织内存一份，并关联该事件发生时挂载的仓库。后台 Codex 根据分析 Skill 核对证据，客户审批后的 Markdown 通过 Git 发布，后续会话可用 MCP 检索。
 
-## 本地运行
+## Docker Compose 部署后端
 
-需要 Git、Python 3.11+、uv、Rust/Cargo、Docker Compose。使用本机模式进行模型联调还需要已登录的 Codex CLI。
+服务器需要 Docker Engine 26+ 和 Docker Compose v2。获取项目代码后，在仓库根目录执行：
 
 ```sh
-# 启动 PostgreSQL、FastAPI、分析 Worker 和 Gateway。仅用于可信的本地测试数据。
-python3 dev.py up --trusted-local-codex
-
-# 在另一个终端运行隔离的回归测试
-python3 dev.py test
+cp .env.example .env
+# 编辑 .env，填写数据库密码、初始管理员密码和 Codex API 密钥。
+docker compose up -d --build --wait
+docker compose ps
 ```
+
+Compose 启动 PostgreSQL、FastAPI 和 Worker，并构建按任务启动的 Codex 镜像。`runner-image` 服务完成后会正常退出。服务器的宿主机只需要 Docker 和 Compose，Python、Git 和 Codex CLI 都在各自使用的镜像中。Worker 通过宿主的 Docker socket 启动临时容器，每个临时容器只挂载当前任务的只读输入和独立输出目录。
+
+管理端和客户工作台仍通过 `127.0.0.1:17865` 访问，首次初始化的管理账号为 `admin@localhost`。仅查看页面时可以使用 SSH 端口转发。给员工接入时，通过 HTTPS 反向代理指向 `127.0.0.1:17865`，设置 `DEVCONTEXT_HTTPS=1`，并将开发电脑上 Gateway 的 `DEVCONTEXT_API` 指向该 HTTPS 地址。
+
+数据库保存在 `devcontext_pgdata` 卷，已发布知识保存在 `DEVCONTEXT_DATA` 下的 `repos/`，默认 `~/.local/share/devcontext-dev/repos/`。两处数据应一起备份。从旧版宿主机部署迁移时，先停掉原 API 和 Worker，继续使用原有的 `DEVCONTEXT_DATA` 和数据库密码。已有账号的密码保持原值。`docker compose down` 停止服务并保留数据库和知识文件。
+
+## 本地运行
+
+本地后端也按上面的方式用 Compose 启动。需要从源码联调 Gateway 时，在开发电脑上用 Rust/Cargo 构建并启动它：
+
+```sh
+cargo build --locked --manifest-path apps/gateway/Cargo.toml
+./apps/gateway/target/debug/devcontext-gateway serve
+```
+
+Windows 运行 `.\apps\gateway\target\debug\devcontext-gateway.exe serve`。Gateway 的令牌与离线队列在 `~/.devcontext`，可用 `DEVCONTEXT_GATEWAY_HOME` 更改。试用环境使用私有 CA 或自签名证书时，将 `DEVCONTEXT_CA_CERT` 指向事先核对过的 PEM 证书文件。Gateway 会以该证书作为后端的信任根，并继续校验后端地址。
 
 | 入口 | 地址 |
 |---|---|
@@ -21,19 +37,28 @@ python3 dev.py test
 | 本机 Gateway | http://127.0.0.1:17867/ |
 | API 文档 | http://127.0.0.1:17865/docs |
 
-开发服务默认仅监听回环地址。管理账号为 `admin@localhost`，随机密码在当前用户的 `~/.local/share/devcontext-dev/dev.env` 中。开发配置、Git 知识库在仓库外；可通过 `DEVCONTEXT_DATA` 更改目录。PostgreSQL 使用 Compose 命名卷，Gateway 的令牌与离线队列在当前用户的 `~/.devcontext` 下，可用 `DEVCONTEXT_GATEWAY_HOME` 更改。本地演示请使用测试账号和测试仓库。
+三个静态设计原型归档在 `prototypes/`。从仓库根目录启动静态服务后访问 `/prototypes/`，也可直接打开 `prototypes/index.html`。原型数据保存在浏览器里。
 
-Ctrl+C 停止应用进程，`python3 dev.py db-stop` 停止开发数据库。三个静态设计原型归档在 `prototypes/`。从仓库根目录启动静态服务后访问 `/prototypes/`，也可直接打开 `prototypes/index.html`。原型数据保存在浏览器里。
+## 回归测试
 
-如需运行浏览器回归，在开发数据库启动后执行：
+测试需要 Git、Python 3.11+、uv、Rust/Cargo 和 PostgreSQL。可以用测试配置的 `.env` 启动数据库，连接字符串里的密码与 `.env` 的 `POSTGRES_PASSWORD` 一致：
 
 ```sh
-uv sync --frozen --group e2e
-uv run --frozen --group e2e playwright install --only-shell chromium
-uv run --frozen --group e2e python -m server.local .venv/bin/python -m pytest -q tests/e2e
+docker compose up -d --wait db
+export DATABASE_URL='host=127.0.0.1 port=17866 dbname=devcontext user=devcontext password=TEST_DB_PASSWORD'
+cargo build --locked --manifest-path apps/gateway/Cargo.toml
+cargo test --locked --manifest-path apps/gateway/Cargo.toml
+uv run --frozen python -m pytest -q
 ```
 
-Windows 将上述命令中的 `.venv/bin/python` 换为 `.venv/Scripts/python.exe`。测试使用独立的 PostgreSQL schema、临时知识库和随机监听端口。
+在 PowerShell 中用 `$env:DATABASE_URL = '…'` 设置同一连接字符串。如需运行浏览器回归，再执行：
+
+```sh
+uv run --frozen --group e2e playwright install --only-shell chromium
+uv run --frozen --group e2e python -m pytest -q tests/e2e
+```
+
+测试使用独立的 PostgreSQL schema、临时知识库和随机监听端口。
 
 ## 接入与验收
 
@@ -52,7 +77,7 @@ Windows 将上述命令中的 `.venv/bin/python` 换为 `.venv/Scripts/python.ex
 
 - **采集。** Rust Gateway 在本机 SQLite 事务中记录挂载快照和待发送事件，上传成功后清除队列项。事件 ID 和服务端唯一约束共同处理重试。队列按后端与组织隔离。当前适配器支持有远程 URL 的 HTTP(S)、SSH 和 Git 仓库。
 - **隔离分析。** Worker 每次启动新的临时 Codex 会话和工作目录，分析与用户对话分别保存。Skill 提供准入标准，Agent 自行决定检索历史的顺序。输入包括本组织的增量范围、历史轨迹、有效知识、归档版本、分析事件和历史决定。数据库保存每次运行用的 Skill 指纹、知识基线和覆盖范围。SSE 可以重放已保存的进度。
-- **模型运行方式。** 默认 Worker 为每个任务启动单独容器，容器仅挂载该组织的只读任务快照和本次结果目录；专用 MCP 工具可分页查询证据。先执行 `python3 dev.py runner-image` 构建镜像，再设置 `CODEX_API_KEY` 并运行 `python3 dev.py up`。本机登录模式使用 Codex 的只读沙箱，但子进程与宿主共用操作系统用户，仅用于可信本地联调。
+- **模型运行方式。** Worker 为每个任务启动单独容器，容器仅挂载该组织的只读任务快照和本次结果目录。专用 MCP 工具可分页查询证据。分析镜像由 Compose 构建，Worker 从 `.env` 获取 `CODEX_API_KEY`。
 - **知识发布。** 知识正文保存在每个项目独立的 bare Git 仓库中，数据库中的提交指针决定生效版本。报告提交按项目加锁。旧基线、旧报告和重复提交分别处理；报告生成期间发生审批时，新分析从实际审过的轨迹截止点继续。空选也保存反对记录。手工发布同样检查基线与审批人权限。
 - **配置。** 自动分析周期默认 86400 秒，`DEVCONTEXT_ANALYSIS_INTERVAL=0` 关闭定时调度。开发默认容量为每个知识库 65536 字节，`DEVCONTEXT_KNOWLEDGE_BYTES` 可调整。管理员按知识库设置成员的无访问、只读知识、审阅变更或审批发布权限。同组织成员默认只能阅读和检索已发布知识，审阅权限开放分析、项目对话与建议依据，审批发布权限另可提交决定及保存文件。正式 HTTPS 部署需设置 `DEVCONTEXT_HTTPS=1` 并配置独立密钥、存储和备份。
 - **共享环境知识。** 新建组织时创建 `@environment`。其分析可以阅读组织所有项目的证据；项目知识则从挂载关联取增量范围。SessionStart 会尝试载入环境索引和仓库知识描述，已发布文件按需检索。

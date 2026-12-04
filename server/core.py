@@ -17,7 +17,7 @@ DATA = Path(
 
 
 def connect():
-    return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+    return psycopg.connect(os.environ.get("DATABASE_URL", ""), row_factory=dict_row)
 
 
 def normalize_remote(value):

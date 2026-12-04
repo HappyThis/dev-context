@@ -55,10 +55,28 @@ async def private_api_responses(request: Request, call_next):
     return response
 
 
-def user(request: Request):
+Console = Literal["admin", "customer"]
+LEGACY_SESSION_COOKIE = "dc_session"
+SESSION_COOKIES = {"admin": "dc_admin_session", "customer": "dc_customer_session"}
+
+
+def require_console(account, console: Console | None):
+    if console == "admin" and account["org"] is not None:
+        raise HTTPException(403, "需要平台管理员")
+    if console == "customer" and account["org"] is None:
+        raise HTTPException(403, "需要客户账号")
+    return account
+
+
+def user(request: Request, console: Console | None = None, *, allow_legacy_cookie=False):
+    cookie = SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE)
     token = request.headers.get("authorization", "").removeprefix(
         "Bearer "
-    ) or request.cookies.get("dc_session", "")
+    ) or request.cookies.get(cookie)
+    if not token and allow_legacy_cookie:
+        token = request.cookies.get(LEGACY_SESSION_COOKIE)
+    if not token:
+        raise HTTPException(401, "请登录")
     with connect() as c:
         row = c.execute(
             """SELECT a.id,a.org,a.email FROM accounts a JOIN sessions s ON s.account=a.id
@@ -67,19 +85,15 @@ def user(request: Request):
         ).fetchone()
     if not row:
         raise HTTPException(401, "请登录")
-    return row
+    return require_console(row, console)
 
 
-def customer(u=Depends(user)):
-    if not u["org"]:
-        raise HTTPException(403, "需要客户账号")
-    return u
+def customer(request: Request):
+    return user(request, "customer", allow_legacy_cookie=True)
 
 
-def admin(u=Depends(user)):
-    if u["org"]:
-        raise HTTPException(403, "需要平台管理员")
-    return u
+def admin(request: Request):
+    return user(request, "admin", allow_legacy_cookie=True)
 
 
 class Login(BaseModel):
@@ -88,7 +102,7 @@ class Login(BaseModel):
 
 
 @api.post("/api/login")
-def login(body: Login, response: Response):
+def login(body: Login, request: Request, response: Response, console: Console | None = None):
     with connect() as c:
         u = c.execute(
             "SELECT * FROM accounts WHERE email=%s FOR UPDATE",
@@ -100,19 +114,22 @@ def login(body: Login, response: Response):
             ok = False
         if not ok:
             raise HTTPException(401, "账号、密码或状态有误")
+        require_console(u, console)
         token = secrets.token_urlsafe(32)
         c.execute(
             "INSERT INTO sessions VALUES(%s,%s,now()+interval '7 days')",
             (token_hash(token), u["id"]),
         )
         response.set_cookie(
-            "dc_session",
+            SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE),
             token,
             httponly=True,
             samesite="strict",
             secure=os.getenv("DEVCONTEXT_HTTPS") == "1",
             max_age=604800,
         )
+        if console is not None and LEGACY_SESSION_COOKIE in request.cookies:
+            response.delete_cookie(LEGACY_SESSION_COOKIE)
         return {"token": token, "email": u["email"], "org": u["org"]}
 
 
@@ -177,8 +194,8 @@ def poll_device(body: DevicePoll):
 
 
 @api.get("/api/me")
-def me(u=Depends(user)):
-    return u
+def me(request: Request, console: Console | None = None):
+    return user(request, console)
 
 
 @api.get("/api/orgs")
@@ -669,7 +686,7 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
         cursor = after
         while True:
             try:
-                account = user(request)
+                account = customer(request)
             except HTTPException:
                 return
             with connect() as c:
@@ -699,13 +716,12 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
 
 
 @api.post("/api/logout")
-def logout(request: Request, response: Response):
-    with connect() as c:
-        c.execute(
-            "DELETE FROM sessions WHERE token=%s",
-            (token_hash(request.cookies.get("dc_session", "")),),
-        )
-    response.delete_cookie("dc_session")
+def logout(request: Request, response: Response, console: Console | None = None):
+    cookie = SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE)
+    if token := request.cookies.get(cookie):
+        with connect() as c:
+            c.execute("DELETE FROM sessions WHERE token=%s", (token_hash(token),))
+    response.delete_cookie(cookie)
     return {"logout": True}
 
 

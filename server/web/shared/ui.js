@@ -8,6 +8,7 @@ export const esc = (x) =>
       ],
   );
 
+export const consoleScope = location.pathname.startsWith("/admin") ? "admin" : "customer";
 export const session = { account: null, view: 0, render: null };
 let noticeTimer;
 export function notice(text) {
@@ -16,7 +17,8 @@ export function notice(text) {
   noticeTimer = setTimeout(() => ($("notice").textContent = ""), 5000);
 }
 export async function api(path, method = "GET", body) {
-  const response = await fetch("/api" + path, {
+  const scope = ["/login", "/me", "/logout"].includes(path) ? `?console=${consoleScope}` : "";
+  const response = await fetch("/api" + path + scope, {
     method,
     cache: "no-store",
     headers: body ? { "Content-Type": "application/json" } : {},

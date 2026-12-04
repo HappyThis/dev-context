@@ -1,6 +1,23 @@
+name: devcontext
+
+x-backend-environment: &backend-environment
+  PGHOST: db
+  PGDATABASE: devcontext
+  PGUSER: devcontext
+  PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  DEVCONTEXT_DATA: /var/lib/devcontext
+
+x-knowledge-files: &knowledge-files
+  type: bind
+  source: ${DEVCONTEXT_DATA:-~/.local/share/devcontext-dev}/repos
+  target: /var/lib/devcontext/repos
+  bind:
+    create_host_path: true
+
 services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: devcontext
       POSTGRES_USER: devcontext
@@ -8,9 +25,70 @@ services:
     ports: ["127.0.0.1:17866:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U devcontext"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "devcontext", "-d", "devcontext"]
       interval: 2s
       timeout: 3s
       retries: 30
+
+  api:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+      target: api
+    restart: unless-stopped
+    environment:
+      <<: *backend-environment
+      DEVCONTEXT_ADMIN_PASSWORD: ${DEVCONTEXT_ADMIN_PASSWORD:-}
+      DEVCONTEXT_HTTPS: ${DEVCONTEXT_HTTPS:-0}
+      DEVCONTEXT_KNOWLEDGE_BYTES: ${DEVCONTEXT_KNOWLEDGE_BYTES:-65536}
+    ports: ["127.0.0.1:17865:17865"]
+    volumes:
+      - *knowledge-files
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:17865/openapi.json', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  runner-image:
+    image: ${COMPOSE_PROJECT_NAME}-codex:local
+    build:
+      context: ./server
+      dockerfile: Codex.Dockerfile
+    entrypoint: ["/bin/true"]
+
+  worker:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+      target: worker
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 25s
+    environment:
+      <<: *backend-environment
+      CODEX_API_KEY: ${CODEX_API_KEY:-}
+      DEVCONTEXT_ANALYSIS_INTERVAL: ${DEVCONTEXT_ANALYSIS_INTERVAL:-86400}
+      DEVCONTEXT_RUNNER_IMAGE: ${COMPOSE_PROJECT_NAME}-codex:local
+      DEVCONTEXT_JOB_VOLUME: ${COMPOSE_PROJECT_NAME}_analysis_jobs
+    volumes:
+      - *knowledge-files
+      - analysis_jobs:/var/lib/devcontext-jobs
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+    depends_on:
+      api:
+        condition: service_healthy
+      runner-image:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:
+  analysis_jobs:
+    name: ${COMPOSE_PROJECT_NAME}_analysis_jobs

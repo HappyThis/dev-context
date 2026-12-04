@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from psycopg.types.json import Jsonb
 from .core import ROOT, connect, files_at, valid_path
 
 SKILL = ROOT / "analysis/skills/analyze-traces/SKILL.md"
+JOB_DIRECTORY = Path("/var/lib/devcontext-jobs")
 FIELDS = {
     "action": {"type": "string", "enum": ["add", "modify", "archive"]},
     "path": {"type": "string"},
@@ -95,9 +97,26 @@ def check(items, events, docs):
         used.add(path)
 
 
+def runner_mounts(work, output, job_volume):
+    if not job_volume:
+        return ["-v", f"{work}:/work:ro", "-v", f"{output}:/output"]
+    job = work.parent.name
+    return [
+        "--mount",
+        f"type=volume,src={job_volume},dst=/work,volume-subpath={job}/{work.name},readonly,volume-nocopy",
+        "--mount",
+        f"type=volume,src={job_volume},dst=/output,volume-subpath={job}/{output.name},volume-nocopy",
+    ]
+
+
 def run_agent(run):
-    with tempfile.TemporaryDirectory(prefix="devcontext-run-") as tmp:
-        work = Path(tmp)
+    job_volume = os.getenv("DEVCONTEXT_JOB_VOLUME")
+    with tempfile.TemporaryDirectory(
+        prefix="devcontext-run-", dir=JOB_DIRECTORY if job_volume else None
+    ) as tmp:
+        job = Path(tmp)
+        work = job / "input"
+        work.mkdir()
         with connect() as c:
             project = c.execute(
                 "SELECT * FROM projects WHERE id=%s", (run["project"],)
@@ -198,14 +217,17 @@ def run_agent(run):
             "result.json",
             prompt,
         ]
+        runner_name = None
+        result_path = work / "result.json"
         if os.getenv("DEVCONTEXT_TRUSTED_LOCAL_RUNNER") == "1":
             # Development only: use the developer's Codex login for trusted local fixtures.
             cmd = [os.environ.get("CODEX_BIN", "codex"), *args]
         else:
             if not os.getenv("CODEX_API_KEY"):
                 raise RuntimeError("Container worker requires CODEX_API_KEY")
-            output_directory = work / "output"
+            output_directory = job / "output"
             output_directory.mkdir()
+            result_path = output_directory / "result.json"
             args[args.index("result.json")] = "/output/result.json"
             args[-1] = (
                 SKILL.read_text()
@@ -226,13 +248,14 @@ def run_agent(run):
             ]
             uid = os.getuid() if hasattr(os, "getuid") else 1000
             gid = os.getgid() if hasattr(os, "getgid") else 1000
+            runner_name = "devcontext-" + str(run["id"])
             cmd = [
                 "docker",
                 "run",
                 "--rm",
                 "--init",
                 "--name",
-                "devcontext-" + str(run["id"]),
+                runner_name,
                 "--cap-drop=ALL",
                 "--security-opt",
                 "no-new-privileges",
@@ -251,13 +274,10 @@ def run_agent(run):
                 f"/home/node/.codex:uid={uid},gid={gid},mode=0700",
                 "-e",
                 "CODEX_API_KEY",
-                "-v",
-                f"{work}:/work:ro",
-                "-v",
-                f"{output_directory}:/output",
+                *runner_mounts(work, output_directory, job_volume),
                 "-w",
                 "/work",
-                "devcontext-codex:local",
+                os.getenv("DEVCONTEXT_RUNNER_IMAGE", "devcontext-codex:local"),
                 *args,
             ]
         with tempfile.TemporaryFile(mode="w+") as err:
@@ -275,18 +295,23 @@ def run_agent(run):
                         "DATABASE_URL",
                         "DEVCONTEXT_ADMIN_PASSWORD",
                         "POSTGRES_PASSWORD",
+                        "PGPASSWORD",
                     }
                 },
             )
 
             def stop():
-                if cmd[0] == "docker":
-                    subprocess.run(
-                        ["docker", "kill", "devcontext-" + str(run["id"])],
-                        capture_output=True,
-                        timeout=15,
-                    )
-                proc.kill()
+                if proc.poll() is None:
+                    proc.kill()
+                if runner_name:
+                    try:
+                        subprocess.run(
+                            ["docker", "rm", "--force", runner_name],
+                            capture_output=True,
+                            timeout=15,
+                        )
+                    except subprocess.TimeoutExpired:
+                        pass
 
             timer = threading.Timer(300, stop)
             timer.start()
@@ -315,11 +340,11 @@ def run_agent(run):
                     )
             finally:
                 timer.cancel()
-                if proc.poll() is None:
-                    stop()
-        result_path = work / (
-            "output/result.json" if cmd[0] == "docker" else "result.json"
-        )
+                try:
+                    if proc.poll() is None:
+                        stop()
+                finally:
+                    timer.join()
         output = json.loads(result_path.read_text())
         if run["kind"] == "chat":
             return output
@@ -373,6 +398,13 @@ def once(analyzer=run_agent):
                 "INSERT INTO run_events(run,body) VALUES(%s,%s)",
                 (run["id"], Jsonb({"type": "analysis." + status})),
             )
+    except (KeyboardInterrupt, SystemExit):
+        with connect() as c:
+            c.execute(
+                "UPDATE runs SET status='queued',started=NULL WHERE id=%s AND status='running'",
+                (run["id"],),
+            )
+        raise
     except Exception as e:
         with connect() as c:
             c.execute(
@@ -389,7 +421,12 @@ def once(analyzer=run_agent):
     return True
 
 
+def stop_worker(_signum, _frame):
+    raise SystemExit(0)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_worker)
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()

@@ -14,13 +14,23 @@ use tauri_plugin_updater::UpdaterExt;
 struct Service(Mutex<Option<Child>>);
 #[derive(Default)]
 struct AuthorizationPage(Mutex<Option<reqwest::Url>>);
-fn spawn_gateway() -> std::io::Result<Child> {
+fn gateway_command() -> std::io::Result<Command> {
     let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "devcontext-gateway.exe"
     } else {
         "devcontext-gateway"
     });
-    Command::new(exe).arg("serve").spawn()
+    let mut command = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(command)
+}
+fn spawn_gateway() -> std::io::Result<Child> {
+    gateway_command()?.arg("serve").spawn()
 }
 fn endpoint(path: &str) -> String {
     let port = std::env::var("DEVCONTEXT_PORT")
@@ -132,14 +142,8 @@ async fn install_update(
     if owned.try_wait().map_err(|e| e.to_string())?.is_some() {
         return Err("请先结束独立启动的 Gateway".into());
     }
-    let executable = std::env::current_exe()
+    if !gateway_command()
         .map_err(|e| e.to_string())?
-        .with_file_name(if cfg!(windows) {
-            "devcontext-gateway.exe"
-        } else {
-            "devcontext-gateway"
-        });
-    if !Command::new(executable)
         .arg("stop")
         .status()
         .map_err(|e| e.to_string())?

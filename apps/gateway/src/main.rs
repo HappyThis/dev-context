@@ -97,6 +97,16 @@ fn app() -> Result<App> {
     {
         return Err("use HTTPS for remote DevContext servers".into());
     }
+    let mut client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10));
+    if let Some(path) = env::var_os("DEVCONTEXT_CA_CERT") {
+        let certificate = reqwest::Certificate::from_pem(&fs::read(path)?)?;
+        client = client
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(certificate);
+    }
     Ok(App {
         dir,
         backend,
@@ -106,11 +116,7 @@ fn app() -> Result<App> {
         shutdown: Default::default(),
         backend_unavailable: Default::default(),
         local_token: c.query_row("SELECT v FROM settings WHERE k='ipc'", [], |r| r.get(0))?,
-        client: reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()?,
+        client: client.build()?,
     })
 }
 fn git(path: &Path, args: &[&str]) -> Option<String> {

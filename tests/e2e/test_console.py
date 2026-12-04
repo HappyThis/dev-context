@@ -66,11 +66,16 @@ def test_select_reviewers_approve_and_retrieve(console_url, client):
     with pw.sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            admin = browser.new_page()
-            customer = browser.new_page()
+            context = browser.new_context()
+            admin = context.new_page()
+            customer = context.new_page()
             login(customer, report_url, member["email"], member["initial_password"])
             pw.expect(customer.get_by_role("heading", name="暂无变更审阅权限")).to_be_visible()
+            login(admin, console_url + "/admin/", member["email"], member["initial_password"])
+            pw.expect(admin.locator("#login-error")).to_have_text("需要平台管理员")
             login(admin, console_url + "/admin/", admin_email, admin_password)
+            customer.reload()
+            pw.expect(customer.locator("#identity")).to_have_text(member["email"])
             admin.get_by_role("button", name="管理权限 · example.test/team/orders").click()
             dialog = admin.get_by_role("dialog")
             dialog.get_by_role("checkbox", name=member["email"]).check()
@@ -97,5 +102,9 @@ def test_select_reviewers_approve_and_retrieve(console_url, client):
             pw.expect(customer.get_by_role("heading", name="对账字段")).to_be_visible()
             result = client.get("/api/search", params={"repository": remote, "q": "对账字段"})
             assert [r["path"] for r in result.json()] == ["api/orders.md"]
+            admin.get_by_role("button", name="退出", exact=True).click()
+            pw.expect(admin.get_by_role("heading", name="登录平台管理后台")).to_be_visible()
+            customer.reload()
+            pw.expect(customer.get_by_role("heading", name="对账字段")).to_be_visible()
         finally:
             browser.close()
