@@ -1,3 +1,5 @@
+/*! Web Awesome components — classic-script bundle for the static prototypes. See LICENSES.txt. */
+(function(){
 /*! Copyright 2026 Fonticons, Inc. - https://webawesome.com/license */var Ht=()=>({checkValidity(e){let t=e.input,o={message:"",isValid:!0,invalidKeys:[]};if(!t)return o;let a=!0;if("checkValidity"in t&&(a=t.checkValidity()),a)return o;if(o.isValid=!1,"validationMessage"in t&&(o.message=t.validationMessage),!("validity"in t))return o.invalidKeys.push("customError"),o;for(let r in t.validity){if(r==="valid")continue;let n=r;t.validity[n]&&o.invalidKeys.push(n)}return o}});/*! Copyright 2026 Fonticons, Inc. - https://webawesome.com/license */var et=class extends Event{constructor(){super("wa-invalid",{bubbles:!0,cancelable:!1,composed:!0})}};/*! Copyright 2026 Fonticons, Inc. - https://webawesome.com/license */var Ke=Object.defineProperty,Ge=Object.getOwnPropertyDescriptor,jt=e=>{throw TypeError(e)},s=(e,t,o,a)=>{for(var r=a>1?void 0:a?Ge(t,o):t,n=e.length-1,i;n>=0;n--)(i=e[n])&&(r=(a?i(t,o,r):i(r))||r);return a&&r&&Ke(t,o,r),r},Wt=(e,t,o)=>t.has(e)||jt("Cannot "+o),Yt=(e,t,o)=>(Wt(e,t,"read from private field"),o?o.call(e):t.get(e)),Xt=(e,t,o)=>t.has(e)?jt("Cannot add the same private member more than once"):t instanceof WeakSet?t.add(e):t.set(e,o),Kt=(e,t,o,a)=>(Wt(e,t,"write to private field"),a?a.call(e,o):t.set(e,o),o);/**
  * @license
  * Copyright 2019 Google LLC
@@ -1739,3 +1741,5 @@
         <slot name="end"></slot>
       </span>
     `}};I.css=[ut,Xe];s([c({reflect:!0})],I.prototype,"variant",2);s([c({reflect:!0})],I.prototype,"appearance",2);s([c({type:Boolean,reflect:!0})],I.prototype,"pill",2);s([c({reflect:!0})],I.prototype,"attention",2);I=s([C("wa-badge")],I);/*! Copyright 2026 Fonticons, Inc. - https://webawesome.com/license */
+
+})();

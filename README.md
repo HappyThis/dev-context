@@ -23,7 +23,7 @@ python3 dev.py test
 
 开发服务默认仅监听回环地址。管理账号为 `admin@localhost`，随机密码在当前用户的 `~/.local/share/devcontext-dev/dev.env` 中。开发配置、Git 知识库在仓库外；可通过 `DEVCONTEXT_DATA` 更改目录。PostgreSQL 使用 Compose 命名卷，Gateway 的令牌与离线队列在当前用户的 `~/.devcontext` 下，可用 `DEVCONTEXT_GATEWAY_HOME` 更改。本地演示请使用测试账号和测试仓库。
 
-Ctrl+C 停止应用进程，`python3 dev.py db-stop` 停止开发数据库。三个原有浏览器设计原型仍可作为独立静态页面使用；它们的数据保存在浏览器里，和上述 API 联调界面分开。
+Ctrl+C 停止应用进程，`python3 dev.py db-stop` 停止开发数据库。三个静态设计原型归档在 `prototypes/`。从仓库根目录启动静态服务后访问 `/prototypes/`，也可直接打开 `prototypes/index.html`。原型数据保存在浏览器里。
 
 ## 接入与验收
 
@@ -66,6 +66,6 @@ integrations/codex/     可安装的 Codex 插件
 analysis/skills/        两类 Agent 共用的分析 Skill
 server/                 API、PostgreSQL 数据模型、Git 发布、Worker
 server/web/             使用真实 API 的联调工作台和管理端
-admin/ user/ gateway/   保留的交互设计原型
+prototypes/             归档的管理端、客户端和 Gateway 静态原型
 tests/                  权限、队列、幂等、版本竞争和发布回归测试
 ```

@@ -731,4 +731,4 @@ def shared_style(name: str):
         raise HTTPException(404)
     if name == "app-shell.css":
         return FileResponse(ROOT / "apps/gateway/ui/app-shell.css")
-    return FileResponse(ROOT / name)
+    return FileResponse(ROOT / "server/web/shared/base.css")
