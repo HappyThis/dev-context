@@ -1,0 +1,1 @@
+{"name":"devcontext","version":"0.1.0","description":"Capture Codex project events through the local Gateway and retrieve approved project knowledge.","skills":"./skills/","mcpServers":"./.mcp.json"}

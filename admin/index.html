@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>平台管理后台 · DevContext</title>
+  <link rel="stylesheet" href="../user/vendor/webawesome/components.css?v=db969d937237">
+  <link rel="stylesheet" href="../style.css?v=4e4dc7300e32">
+  <link rel="stylesheet" href="../app-shell.css?v=246ca7dfd561">
+  <link rel="stylesheet" href="surface.css?v=d434bd689d15">
+  <script src="../user/vendor/webawesome/components.iife.js?v=iife-a5c3577045ab"></script>
+  <script defer src="../shared.js?v=bd9ee3638341"></script>
+  <script defer src="app.js?v=8d2457550e54"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <div class="app-shell">
+    <aside class="app-rail">
+      <div class="rail-brand">
+        <span class="brandmark" aria-hidden="true"><b></b><b></b><b></b></span>
+        <span class="brand-text">DevContext<small>平台管理后台</small></span>
+      </div>
+      <nav aria-label="平台管理导航">
+        <a href="#main" aria-current="page" aria-label="组织与账号" title="组织与账号">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l12-2v18m0-13h4v13M2 21h20M8 8h1m2 0h1m-4 4h1m2 0h1m-4 4h1m2 0h1"/></svg>
+          <span>组织与账号</span>
+        </a>
+      </nav>
+    </aside>
+    <div class="app-content">
+      <header class="view-bar">
+        <h1>组织与账号</h1>
+        <span class="session-account">平台管理员</span>
+      </header>
+      <main id="main" tabindex="-1">
+        <div class="admin-workspace">
+          <section class="admin-panel organizations" aria-labelledby="org-title">
+            <div class="panel-heading">
+              <h2 id="org-title">组织目录</h2>
+              <wa-button size="small" appearance="outlined" data-act="newOrg">新建组织</wa-button>
+            </div>
+            <input id="search" type="search" aria-label="搜索组织" placeholder="搜索组织">
+            <div id="orglist"></div>
+          </section>
+          <section class="admin-panel directory" id="directory" aria-label="客户账号"></section>
+        </div>
+      </main>
+    </div>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialogtitle">
+    <form id="form">
+      <div class="dialoghead">
+        <h2 id="dialogtitle"></h2>
+        <button class="icon" type="button" id="close" aria-label="关闭">×</button>
+      </div>
+      <div id="fields"></div>
+      <p id="error" role="alert"></p>
+      <div class="actions">
+        <!-- Keep implicit submission from the native form inputs. -->
+        <button type="submit" hidden></button>
+        <wa-button id="cancel" size="small" appearance="outlined">取消</wa-button>
+        <wa-button id="confirm" size="small" variant="brand" type="submit">确定</wa-button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" role="status"></div>
+</body>
+</html>

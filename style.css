@@ -1,0 +1,102 @@
+/* DevContext 基础层：reset、排版、表单、dialog、toast。
+   设计 token 与应用外壳在 app-shell.css，各端私有样式在 <surface>/surface.css。
+   这里只保留三端共用的规则，不放任何具体组件。 */
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+h1, h2, h3, p { margin: 0; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button, a { touch-action: manipulation; }
+button { cursor: pointer; background: none; border: 0; }
+button:disabled { opacity: .5; cursor: default; }
+a { color: var(--accent); }
+
+/* 全站唯一的焦点环：用主色，和按钮、链接保持一致 */
+:is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 跳转链接：聚焦时固定在左上角，压在 rail 之上 */
+.skip {
+  position: fixed; top: -60px; left: 8px; z-index: 10;
+  padding: 8px 12px; border-radius: var(--r-control);
+  background: var(--surface); box-shadow: 0 2px 10px #121d2426;
+  font-size: 13px; text-decoration: none;
+}
+.skip:focus { top: 8px; }
+
+/* ── 排版 ───────────────────────────────────────── */
+
+h1 { font-size: 19px; line-height: 1.3; letter-spacing: -.3px; }
+h2 { font-size: 16px; letter-spacing: -.2px; }
+h3 { font-size: 14px; }
+.sub { margin-top: 6px; color: var(--muted); font-size: 13px; }
+time { font-family: var(--mono); }
+
+.ui-icon { vertical-align: middle; flex-shrink: 0; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.event-desc, .org-option, .checkrow label, td { overflow-wrap: anywhere; }
+
+/* ── 空状态：等宽字体主文案 + 可选补充说明 ───────── */
+
+.empty { padding: 20px var(--card-inset); color: var(--muted); font: 13px/1.7 var(--mono); }
+.empty small { display: block; margin-top: 4px; color: var(--faint); font: 12px/1.6 var(--sans); }
+
+/* ── 表单 ───────────────────────────────────────── */
+
+label.field { display: block; margin: 14px 0; font-size: 13px; font-weight: 600; }
+
+input:not([type=checkbox]), select, textarea {
+  width: 100%; margin-top: 6px; padding: 7px 10px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-control);
+  background: #fff;
+}
+textarea { resize: vertical; }
+
+/* ── dialog ─────────────────────────────────────── */
+
+dialog {
+  width: min(440px, 92vw); max-height: 85dvh; overflow: auto;
+  padding: 20px;
+  border: 1px solid var(--line); border-radius: var(--r-card);
+  background: var(--surface); color: var(--ink);
+  box-shadow: 0 18px 70px #121d2426;
+}
+dialog::backdrop { background: #161c2a80; }
+
+.dialoghead {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 14px; padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.dialoghead .icon {
+  width: 26px; height: 26px; border-radius: var(--r-control);
+  color: var(--muted); font-size: 19px; line-height: 1;
+}
+.dialoghead .icon:hover { background: var(--wash); color: var(--ink); }
+
+dialog .field { margin: 16px 0; }
+dialog input:not([type=checkbox]), dialog textarea { min-height: 40px; margin-top: 7px; }
+
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+#error { font-size: 13px; color: var(--danger); }
+
+/* ── toast ──────────────────────────────────────── */
+
+#toast {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  z-index: 3; max-width: 90vw;
+  border-radius: var(--r-control); background: #1f2530; color: #fff;
+  font-size: 13px; white-space: normal;
+}
+#toast:not(:empty) { padding: 9px 16px; }
+
+/* ── 动效：只做颜色过渡，并尊重系统设置 ─────────── */
+
+button, .btn, a, input, textarea { transition: background-color .14s, color .14s, border-color .14s; }
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; scroll-behavior: auto !important; }
+}

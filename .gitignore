@@ -1,0 +1,10 @@
+.runtime/
+.venv/
+.env
+__pycache__/
+.pytest_cache/
+target/
+node_modules/
+.DS_Store
+apps/desktop/binaries/
+apps/desktop/gen/

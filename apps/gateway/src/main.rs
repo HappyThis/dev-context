@@ -1,0 +1,654 @@
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::Html,
+    routing::{get, post},
+    Json, Router,
+};
+use rusqlite::{params, Connection, OpenFlags};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::{self, BufRead, Read},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use url::Url;
+use uuid::Uuid;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
+type Response = std::result::Result<Json<Value>, (StatusCode, String)>;
+
+#[derive(Clone)]
+struct App {
+    dir: PathBuf,
+    backend: String,
+    port: u16,
+    local_token: String,
+    shutdown: std::sync::Arc<tokio::sync::Notify>,
+    client: reqwest::Client,
+}
+impl App {
+    fn db(&self) -> Result<Connection> {
+        let c = Connection::open(self.dir.join("gateway.sqlite"))?;
+        c.busy_timeout(Duration::from_secs(3))?;
+        Ok(c)
+    }
+    fn identity(&self) -> Result<Option<(String, String, String)>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT email,org,token FROM identity WHERE backend=?1",
+                [&self.backend],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+    fn endpoint(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/{}", self.port, path)
+    }
+}
+fn home() -> Result<PathBuf> {
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .ok_or("missing user home".into())
+}
+fn app() -> Result<App> {
+    let dir = env::var_os("DEVCONTEXT_GATEWAY_HOME")
+        .map(PathBuf::from)
+        .unwrap_or(home()?.join(".devcontext"));
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let c = Connection::open(dir.join("gateway.sqlite"))?;
+    c.busy_timeout(Duration::from_secs(3))?;
+    c.execute_batch("PRAGMA journal_mode=WAL;
+      CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS identity(backend TEXT PRIMARY KEY,email TEXT NOT NULL,org TEXT NOT NULL,token TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS activity(backend TEXT NOT NULL,org TEXT NOT NULL,event_key TEXT NOT NULL,session TEXT NOT NULL,kind TEXT NOT NULL,roots TEXT NOT NULL,bytes INTEGER NOT NULL,captured INTEGER NOT NULL DEFAULT(unixepoch()),delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(backend,org,event_key));
+      CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY,backend TEXT NOT NULL,org TEXT NOT NULL,event_key TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(backend,org,event_key));")?;
+    c.execute(
+        "INSERT OR IGNORE INTO settings VALUES('ipc',?1)",
+        [Uuid::new_v4().to_string()],
+    )?;
+    let backend = env::var("DEVCONTEXT_API").unwrap_or_else(|_| "http://127.0.0.1:17865".into());
+    let url = Url::parse(&backend)?;
+    if url.scheme() != "https"
+        && !(url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    {
+        return Err("use HTTPS for remote DevContext servers".into());
+    }
+    Ok(App {
+        dir,
+        backend,
+        port: env::var("DEVCONTEXT_PORT")
+            .unwrap_or_else(|_| "17867".into())
+            .parse()?,
+        shutdown: Default::default(),
+        local_token: c.query_row("SELECT v FROM settings WHERE k='ipc'", [], |r| r.get(0))?,
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?,
+    })
+}
+fn git(path: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+fn remote(path: &Path) -> Option<String> {
+    let raw = git(path, &["remote", "get-url", "origin"]).or_else(|| {
+        let names = git(path, &["remote"])?;
+        if names.lines().count() != 1 {
+            return None;
+        }
+        git(path, &["remote", "get-url", names.trim()])
+    })?;
+    let mut url = if raw.contains("://") {
+        Url::parse(&raw).ok()?
+    } else {
+        let (host, path) = raw.split_once(':')?;
+        if !host.contains('@') && !host.contains('.') {
+            return None;
+        }
+        Url::parse(&format!("ssh://{host}/{path}")).ok()?
+    };
+    if !matches!(url.scheme(), "https" | "ssh" | "http" | "git") || url.host_str().is_none() {
+        return None;
+    }
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+fn session_roots(session: &str) -> Result<Vec<PathBuf>> {
+    let codex = env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or(home()?.join(".codex"));
+    let mut dbs: Vec<_> = fs::read_dir(codex)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let n = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u32>()
+                .ok()?;
+            Some((n, e.path()))
+        })
+        .collect();
+    dbs.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let path = &dbs.first().ok_or("Codex project index unavailable")?.1;
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt=c.prepare("SELECT r.path FROM threads t JOIN project_roots r ON t.project_id=r.project_id WHERE t.id=?1 ORDER BY r.position")?;
+    let roots = stmt
+        .query_map([session], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(roots.into_iter().map(PathBuf::from).collect())
+}
+fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+fn ipc(app: &App, h: &HeaderMap) -> std::result::Result<(), (StatusCode, String)> {
+    if h.get("x-devcontext-local").and_then(|v| v.to_str().ok()) != Some(&app.local_token) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "local authentication required".into(),
+        ));
+    }
+    Ok(())
+}
+fn browser(app: &App, h: &HeaderMap) -> std::result::Result<(), (StatusCode, String)> {
+    let expected = format!("127.0.0.1:{}", app.port);
+    if h.get("host").and_then(|v| v.to_str().ok()) != Some(&expected)
+        || h.get("origin")
+            .is_some_and(|o| o.to_str().ok() != Some(&format!("http://{expected}")))
+    {
+        return Err((StatusCode::FORBIDDEN, "unexpected origin".into()));
+    }
+    Ok(())
+}
+async fn login(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    browser(&a, &h)?;
+    let r = a
+        .client
+        .post(format!("{}/api/login", a.backend))
+        .json(&body)
+        .send()
+        .await
+        .map_err(internal)?;
+    if !r.status().is_success() {
+        return Err((StatusCode::UNAUTHORIZED, "登录失败".into()));
+    }
+    let data: Value = r.json().await.map_err(internal)?;
+    store_identity(&a, &data)
+}
+fn store_identity(a: &App, data: &Value) -> Response {
+    let org = data["org"]
+        .as_str()
+        .ok_or((StatusCode::FORBIDDEN, "需要客户账号".into()))?;
+    a.db()
+        .map_err(internal)?
+        .execute(
+            "INSERT OR REPLACE INTO identity VALUES(?1,?2,?3,?4)",
+            params![
+                a.backend,
+                data["email"].as_str(),
+                org,
+                data["token"].as_str()
+            ],
+        )
+        .map_err(internal)?;
+    Ok(Json(json!({"email":data["email"]})))
+}
+async fn pair(State(a): State<App>, h: HeaderMap, Json(_): Json<Value>) -> Response {
+    browser(&a, &h)?;
+    let data: Value = a
+        .client
+        .post(format!("{}/api/devices/start", a.backend))
+        .send()
+        .await
+        .map_err(internal)?
+        .error_for_status()
+        .map_err(internal)?
+        .json()
+        .await
+        .map_err(internal)?;
+    let secret = data["device_code"]
+        .as_str()
+        .ok_or_else(|| internal("missing device code"))?
+        .to_owned();
+    let url = format!(
+        "{}/user/#device/{}",
+        a.backend,
+        data["user_code"]
+            .as_str()
+            .ok_or_else(|| internal("missing user code"))?
+    );
+    a.db()
+        .map_err(internal)?
+        .execute(
+            "INSERT OR REPLACE INTO settings(k,v) VALUES('pairing',?1)",
+            [&secret],
+        )
+        .map_err(internal)?;
+    tokio::spawn(async move {
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let active = a.db().and_then(|db| {
+                Ok(
+                    db.query_row("SELECT v FROM settings WHERE k='pairing'", [], |r| {
+                        r.get::<_, String>(0)
+                    })?,
+                )
+            });
+            if active.as_deref().ok() != Some(secret.as_str()) {
+                break;
+            }
+            let Ok(r) = a
+                .client
+                .post(format!("{}/api/devices/poll", a.backend))
+                .json(&json!({"device_code":secret}))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if r.status().is_client_error() {
+                break;
+            }
+            if !r.status().is_success() {
+                continue;
+            }
+            let Ok(info) = r.json::<Value>().await else {
+                continue;
+            };
+            if info["token"].is_string() {
+                let _ = store_identity(&a, &info);
+                break;
+            }
+        }
+        if let Ok(db) = a.db() {
+            let _ = db.execute("DELETE FROM settings WHERE k='pairing' AND v=?1", [secret]);
+        }
+    });
+    Ok(Json(json!({"url":url,"code":data["user_code"]})))
+}
+async fn status(State(a): State<App>, h: HeaderMap) -> Response {
+    browser(&a, &h)?;
+    let identity = a.identity().map_err(internal)?;
+    let count: i64 = a
+        .db()
+        .map_err(internal)?
+        .query_row(
+            "SELECT count(*) FROM queue WHERE backend=?1 AND org=?2",
+            params![a.backend, identity.as_ref().map(|v| &v.1)],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let db = a.db().map_err(internal)?;
+    let org = identity.as_ref().map(|v| &v.1);
+    let mut stats=db.prepare("SELECT j.value, COUNT(DISTINCT a.session), SUM(a.bytes),MAX(a.captured) FROM activity a,json_each(a.roots) j WHERE a.backend=?1 AND a.org=?2 GROUP BY j.value ORDER BY MAX(a.captured) DESC").map_err(internal)?;
+    let repositories=stats.query_map(params![a.backend,org],|r|Ok(json!({"remote":r.get::<_,String>(0)?,"sessions":r.get::<_,i64>(1)?,"bytes":r.get::<_,i64>(2)?,"time":r.get::<_,i64>(3)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+    let mut recent=db.prepare("SELECT kind,captured,delivered FROM activity WHERE backend=?1 AND org=?2 ORDER BY captured DESC,rowid DESC LIMIT 20").map_err(internal)?;
+    let activity=recent.query_map(params![a.backend,org],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"time":r.get::<_,i64>(1)?,"delivered":r.get::<_,bool>(2)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+    Ok(Json(
+        json!({"email":identity.map(|v|v.0),"queued":count,"repositories":repositories,"activity":activity}),
+    ))
+}
+async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    ipc(&a, &h)?;
+    let (_, org, _) = a
+        .identity()
+        .map_err(internal)?
+        .ok_or((StatusCode::UNAUTHORIZED, "请先登录 Gateway".into()))?;
+    let session = body["session_id"]
+        .as_str()
+        .ok_or((StatusCode::BAD_REQUEST, "missing session_id".into()))?;
+    let kind = body["hook_event_name"]
+        .as_str()
+        .ok_or((StatusCode::BAD_REQUEST, "missing event name".into()))?;
+    let mut roots = session_roots(session).map_err(internal)?;
+    // Codex may persist the project link just after the first turn starts.
+    for _ in 0..3 {
+        if !roots.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        roots = session_roots(session).map_err(internal)?;
+    }
+    let remotes: std::collections::BTreeSet<_> = roots.iter().filter_map(|p| remote(p)).collect();
+    if remotes.is_empty() {
+        return Ok(Json(
+            json!({"collected":false,"reason":"no mapped Git remote"}),
+        ));
+    }
+    let mut facts = serde_json::Map::new();
+    for key in [
+        "turn_id",
+        "tool_use_id",
+        "agent_id",
+        "tool_name",
+        "prompt",
+        "tool_input",
+        "tool_response",
+        "last_assistant_message",
+    ] {
+        if let Some(val) = body.get(key) {
+            facts.insert(key.to_owned(), val.clone());
+        }
+    }
+    let key = format!(
+        "{:x}",
+        Sha256::digest(json!([session, kind, facts]).to_string().as_bytes())
+    );
+    let payload =
+        json!({"session_id":session,"event_id":key,"kind":kind,"remotes":remotes,"body":facts});
+    let mut db = a.db().map_err(internal)?;
+    let tx = db.transaction().map_err(internal)?;
+    let serialized = payload.to_string();
+    let fresh=tx.execute("INSERT OR IGNORE INTO activity(backend,org,event_key,session,kind,roots,bytes) VALUES(?,?,?,?,?,?,?)",params![a.backend,org,key,session,kind,payload["remotes"].to_string(),serialized.len()]).map_err(internal)?;
+    if fresh > 0 {
+        tx.execute(
+            "INSERT OR IGNORE INTO queue(backend,org,event_key,payload) VALUES(?1,?2,?3,?4)",
+            params![a.backend, org, key, serialized],
+        )
+        .map_err(internal)?;
+    }
+    tx.commit().map_err(internal)?;
+    Ok(Json(json!({"collected":true})))
+}
+async fn flush(a: &App) -> Result<()> {
+    let Some((_, org, token)) = a.identity()? else {
+        return Ok(());
+    };
+    let row: Option<(i64, String)> = {
+        use rusqlite::OptionalExtension;
+        a.db()?
+            .query_row(
+                "SELECT id,payload FROM queue WHERE backend=?1 AND org=?2 ORDER BY id LIMIT 1",
+                params![a.backend, org],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+    };
+    if let Some((id, body)) = row {
+        let r = a
+            .client
+            .post(format!("{}/api/traces", a.backend))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+        if r.status() == 401 {
+            a.db()?.execute(
+                "DELETE FROM identity WHERE backend=?1 AND token=?2",
+                params![a.backend, token],
+            )?;
+        }
+        if r.status().is_success() {
+            let mut db = a.db()?;
+            let tx = db.transaction()?;
+            tx.execute("UPDATE activity SET delivered=1 WHERE backend=?1 AND org=?2 AND event_key=(SELECT event_key FROM queue WHERE id=?3)",params![a.backend,org,id])?;
+            tx.execute("DELETE FROM queue WHERE id=?1", [id])?;
+            tx.commit()?;
+        } else {
+            return Err(format!("upload HTTP {}", r.status()).into());
+        }
+    }
+    Ok(())
+}
+async fn search(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    ipc(&a, &h)?;
+    let (_, _, token) = a
+        .identity()
+        .map_err(internal)?
+        .ok_or((StatusCode::UNAUTHORIZED, "login required".into()))?;
+    let repository = body["repository"]
+        .as_str()
+        .ok_or((StatusCode::BAD_REQUEST, "repository required".into()))?;
+    let r = a
+        .client
+        .get(format!("{}/api/search", a.backend))
+        .bearer_auth(&token)
+        .query(&[
+            ("repository", repository),
+            ("q", body["query"].as_str().unwrap_or("")),
+        ])
+        .send()
+        .await
+        .map_err(internal)?;
+    if !r.status().is_success() {
+        return Err((r.status(), "knowledge lookup failed".into()));
+    }
+    Ok(Json(r.json().await.map_err(internal)?))
+}
+async fn shutdown(State(app): State<App>, h: HeaderMap) -> Response {
+    ipc(&app, &h)?;
+    app.shutdown.notify_one();
+    Ok(Json(json!({"stopping":true})))
+}
+async fn context(State(app): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    ipc(&app, &h)?;
+    Ok(Json(initial_context(&app, &body).await.map_err(internal)?))
+}
+async fn initial_context(app: &App, body: &Value) -> Result<Value> {
+    let Some((_, _, token)) = app.identity()? else {
+        return Ok(json!({}));
+    };
+    let session = body["session_id"].as_str().ok_or("session id missing")?;
+    let roots = session_roots(session)?;
+    let mut repos: std::collections::BTreeSet<_> = roots.iter().filter_map(|p| remote(p)).collect();
+    if repos.is_empty() {
+        return Ok(json!({}));
+    }
+    repos.insert("@environment".to_owned());
+    let mut parts = Vec::new();
+    for repo in repos {
+        let rows: Vec<Value> = app
+            .client
+            .get(format!("{}/api/search", app.backend))
+            .bearer_auth(&token)
+            .query(&[("repository", repo.as_str()), ("q", "index.md")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        for row in rows.iter().filter(|r| r["path"] == "index.md") {
+            if let Some(raw) = row["text"].as_str() {
+                let text = if repo == "@environment" {
+                    raw
+                } else {
+                    raw.split("<!-- devcontext:files -->").next().unwrap_or(raw)
+                };
+                parts.push(format!("{repo} ({})\n{text}", row["version"]));
+            }
+        }
+    }
+    if parts.is_empty() {
+        Ok(json!({}))
+    } else {
+        Ok(
+            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":parts.join("\n\n")}}),
+        )
+    }
+}
+async fn serve(a: App) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", a.port)).await?;
+    let background = a.clone();
+    tokio::spawn(async move {
+        loop {
+            let wait = if flush(&background).await.is_ok() {
+                1
+            } else {
+                8
+            };
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    });
+    let signal = a.shutdown.clone();
+    let router = Router::new()
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../ui/index.html")) }),
+        )
+        .route(
+            "/gateway.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../ui/gateway.js"),
+                )
+            }),
+        )
+        .route("/status", get(status))
+        .route("/login", post(login))
+        .route("/pair", post(pair))
+        .route("/context", post(context))
+        .route("/shutdown", post(shutdown))
+        .route("/capture", post(capture))
+        .route("/search", post(search))
+        .with_state(a);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move { signal.notified().await })
+        .await?;
+    Ok(())
+}
+async fn call(a: &App, path: &str, body: &Value) -> Result<Value> {
+    Ok(a.client
+        .post(a.endpoint(path))
+        .header("x-devcontext-local", &a.local_token)
+        .json(body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+async fn mcp(a: &App) -> Result<()> {
+    for line in io::stdin().lock().lines() {
+        let req: Value = serde_json::from_str(&line?)?;
+        let Some(id) = req.get("id") else { continue };
+        let result = match req["method"].as_str() {
+            Some("initialize") => {
+                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"devcontext","version":"0.1.0"}})
+            }
+            Some("tools/list") => {
+                json!({"tools":[{"name":"search_knowledge","description":"Search the published knowledge of a repository by its Git remote URL","inputSchema":{"type":"object","properties":{"repository":{"type":"string"},"query":{"type":"string"}},"required":["repository"]}}]})
+            }
+            Some("tools/call") if req["params"]["name"] == "search_knowledge" => {
+                match call(a, "search", &req["params"]["arguments"]).await {
+                    Ok(v) => json!({"content":[{"type":"text","text":serde_json::to_string(&v)?}]}),
+                    Err(e) => {
+                        json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]})
+                    }
+                }
+            }
+            Some("ping") => json!({}),
+            _ => {
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unknown method"}})
+                );
+                continue;
+            }
+        };
+        println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
+    }
+    Ok(())
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let a = app()?;
+    match env::args().nth(1).as_deref() {
+        Some("hook") => {
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input)?;
+            let body: Value = serde_json::from_str(&input)?;
+            if body["hook_event_name"] == "SessionStart" {
+                let value = call(&a, "context", &body)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                println!("{value}");
+                return Ok(());
+            }
+            if let Err(e) = call(&a, "capture", &body).await {
+                eprintln!("DevContext capture: {e}");
+            }
+            println!("{{}}");
+            Ok(())
+        }
+        Some("stop") => {
+            call(&a, "shutdown", &json!({})).await?;
+            Ok(())
+        }
+        Some("mcp") => mcp(&a).await,
+        Some("serve") | None => serve(a).await,
+        _ => Err("usage: devcontext-gateway [serve|hook|mcp]".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_remote_without_password() {
+        let path = env::temp_dir().join(Uuid::new_v4().to_string());
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        git(
+            &path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://user:super-secret@example.com/demo/orders.git",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            remote(&path).unwrap(),
+            "https://example.com/demo/orders.git"
+        );
+        git(
+            &path,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@example.com:demo/orders.git",
+            ],
+        )
+        .unwrap();
+        assert_eq!(remote(&path).unwrap(), "ssh://example.com/demo/orders.git");
+        git(&path, &["remote", "remove", "origin"]).unwrap();
+        assert!(remote(&path).is_none());
+        fs::remove_dir_all(path).unwrap();
+    }
+}

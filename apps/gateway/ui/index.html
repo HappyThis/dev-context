@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8" /><meta
+  name="viewport"
+  content="width=device-width, initial-scale=1"
+/><title>DevContext Gateway</title>
+<style>
+  body {
+    font: 16px/1.6 system-ui;
+    background: #f6f7f9;
+    color: #232a36;
+    max-width: 800px;
+    margin: 50px auto;
+    padding: 16px;
+  }
+  section {
+    background: white;
+    border: 1px solid #dbe0e7;
+    border-radius: 10px;
+    padding: 20px;
+  }
+  label {
+    display: block;
+    margin: 8px 0;
+  }
+  input,
+  button {
+    font: inherit;
+    padding: 6px;
+  }
+</style>
+<h1>DevContext Gateway</h1>
+<section>
+  <p id="state">正在读取本机状态…</p>
+  <button id="pair">使用客户工作台授权</button>
+  <p id="pair-info"></p>
+  <form>
+    <label>登录邮箱 <input name="email" type="email" required /></label
+    ><label>密码 <input name="password" type="password" required /></label
+    ><button>登录并授权本机</button>
+  </form>
+  <p id="result" role="status"></p>
+</section>
+<section>
+  <h2>仓库采集</h2>
+  <div id="repos"></div>
+</section>
+<section>
+  <h2>最近活动</h2>
+  <div id="events"></div>
+</section>
+<button hidden id="update">检查更新</button>
+<script src="gateway.js"></script>

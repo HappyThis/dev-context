@@ -1,0 +1,17 @@
+CREATE TABLE IF NOT EXISTS orgs(id uuid PRIMARY KEY, name text UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts(id uuid PRIMARY KEY, org uuid REFERENCES orgs, email text UNIQUE NOT NULL, password text NOT NULL, enabled boolean DEFAULT true NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(token text PRIMARY KEY, account uuid NOT NULL REFERENCES accounts, expires timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(id uuid PRIMARY KEY, org uuid NOT NULL REFERENCES orgs, remote text NOT NULL, head text NOT NULL DEFAULT '', cursor bigint NOT NULL DEFAULT 0, generation integer NOT NULL DEFAULT 0, current_run uuid, UNIQUE(org,remote));
+CREATE TABLE IF NOT EXISTS events(seq bigserial PRIMARY KEY, org uuid NOT NULL REFERENCES orgs, session_id text NOT NULL, event_id text NOT NULL, kind text NOT NULL, body jsonb NOT NULL, roots jsonb NOT NULL, received timestamptz DEFAULT now() NOT NULL, UNIQUE(org,session_id,event_id));
+CREATE TABLE IF NOT EXISTS event_projects(seq bigint REFERENCES events, project uuid REFERENCES projects, PRIMARY KEY(seq,project));
+CREATE INDEX IF NOT EXISTS event_projects_lookup ON event_projects(project,seq);
+CREATE TABLE IF NOT EXISTS runs(id uuid PRIMARY KEY, project uuid NOT NULL REFERENCES projects, generation integer NOT NULL, baseline text NOT NULL, start_seq bigint NOT NULL, end_seq bigint NOT NULL, status text NOT NULL, suggestions jsonb, accepted jsonb, created timestamptz DEFAULT now() NOT NULL, started timestamptz, finished timestamptz);
+CREATE TABLE IF NOT EXISTS run_events(seq bigserial PRIMARY KEY, run uuid NOT NULL REFERENCES runs, body jsonb NOT NULL, created timestamptz DEFAULT now() NOT NULL);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'analysis';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS actor uuid REFERENCES accounts;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS request jsonb;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS reply jsonb;
+CREATE INDEX IF NOT EXISTS runs_project ON runs(project,created DESC);
+CREATE TABLE IF NOT EXISTS reviewers(project uuid REFERENCES projects, account uuid REFERENCES accounts, PRIMARY KEY(project,account));
+CREATE TABLE IF NOT EXISTS device_codes(device_hash text PRIMARY KEY,user_code text UNIQUE NOT NULL,expires timestamptz NOT NULL,account uuid REFERENCES accounts);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS skill_sha256 text;

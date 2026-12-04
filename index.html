@@ -1,0 +1,5 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>DevContext Gateway</title><script>
+const [surface,page] = location.hash.slice(1).split("/");
+const target = ["gateway","admin","user"].includes(surface)?surface:"gateway";
+location.replace("./"+target+"/"+(page?"#"+encodeURIComponent(page):""));
+</script><a href="./gateway/">打开本机 Gateway</a></html>
