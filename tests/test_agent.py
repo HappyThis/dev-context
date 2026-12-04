@@ -36,6 +36,23 @@ def test_one_time_migration_preserves_batch_decisions(client):
         db.execute("DROP SCHEMA " + namespace + " CASCADE")
 
 
+def test_review_migration_expires_old_pending_content_only(client):
+    _, user = tenant(client, auth(client, "admin@localhost", "integration-password"), "prior-review")
+    project = client.get("/api/projects", headers=user).json()[0]["id"]
+    old, approved, current = uuid4(), uuid4(), uuid4()
+    with core.connect() as db:
+        db.execute(
+            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,suggestions)
+               VALUES(%s,%s,0,'',0,1,'ready','[{"action":"add"}]'),
+                     (%s,%s,0,'',0,1,'approved','[{"action":"modify"}]'),
+                     (%s,%s,0,'',0,1,'ready','[{"action":"add","non_code_context":"Company policy"}]')""",
+            (old, project, approved, project, current, project),
+        )
+        db.execute((core.ROOT / "server/migrations/002-knowledge-review.sql").read_text(encoding="utf-8"))
+        states = {row["id"]: row["status"] for row in db.execute("SELECT id,status FROM runs")}
+    assert states == {old: "superseded", approved: "approved", current: "ready"}
+
+
 def test_date_analysis_uses_occurrence_and_can_read_backwards(client):
     admin = auth(client, "admin@localhost", "integration-password")
     org, user = tenant(client, admin, "event-time")
@@ -158,7 +175,8 @@ def test_sdk_loads_skill_and_continues_after_compaction(client, monkeypatch):
     }).json()["id"]
     request_bodies = []
     proposal = dict(action="add", path="api/orders.md", title="Keep order_id", reason="Downstream settlement",
-                    markdown="# Keep order_id", evidence_seq=seq, quote=quote)
+                    markdown="# Keep order_id", evidence_seq=seq, quote=quote,
+                    non_code_context="The settlement team's requirement is an external contract.")
     final = {"type": "message", "id": "msg_final", "role": "assistant", "status": "completed",
              "content": [{"type": "output_text", "annotations": [], "logprobs": [],
                           "text": json.dumps(report(proposal, message="Ready"))}]}
@@ -179,8 +197,10 @@ def test_sdk_loads_skill_and_continues_after_compaction(client, monkeypatch):
         if turn == 1:
             assert "# Skill: review-knowledge" in body["instructions"]
             assert "# Skill: analyze-traces" in body["instructions"]
+            assert "could not recover the essential fact" in body["instructions"]
         if turn >= 2:
             assert "# Skill: prepare-knowledge-proposal" in body["instructions"]
+            assert "non_code_context" in body["instructions"]
         if turn == 3:
             assert any(item.get("type") == "compaction" for item in body["input"])
             assert any(item.get("type") == "function_call_output" and quote in item["output"] for item in body["input"])

@@ -82,12 +82,6 @@ textarea {
 .suggestion input {
   accent-color: var(--accent);
 }
-.suggestion blockquote {
-  color: var(--muted);
-  padding-left: 12px;
-  border-left: 2px solid var(--line);
-  margin: 9px 0;
-}
 dialog label {
   display: block;
   margin: 10px 0;
@@ -251,6 +245,13 @@ body[data-session-view="login"] #main {
 #org-options button:focus-visible { outline:2px solid var(--accent-line); outline-offset:-2px }
 .account-sheet { padding:0; overflow:hidden }
 .account-sheet .headrow { padding:14px 18px }
+.account-search form { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.account-search label { font-weight:600 }
+.account-search input { flex:1; min-width:140px; max-width:360px }
+#account-search-results:not(:empty) { margin-top:12px }
+#account-search-results p { margin:0; color:var(--muted) }
+.search-results th:last-child,.search-results td:last-child { white-space:nowrap }
+.accounts tr:focus-visible { outline:2px solid var(--accent-line); outline-offset:-2px }
 .accounts { width:100%; border-collapse:collapse; text-align:left; font-size:13px }
 .accounts th,.accounts td { padding:10px 16px; border-top:1px solid var(--line) }
 .accounts th { background:var(--wash); color:var(--muted); font-weight:550 }
@@ -270,13 +271,6 @@ body[data-session-view="login"] #main {
 .chat-turn p+p,.chat-turn details{margin-top:8px}
 .chat-turn pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .chatpane label{display:block;margin-top:12px;color:var(--muted)}
-.review-sheet .suggestion{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,1fr);gap:20px;padding:15px 0}
-.suggestion label,.suggestion summary{cursor:pointer}
-.suggestion p,.suggestion details{margin:8px 0 0;color:var(--muted)}
-.change-file{border-radius:6px;border:1px solid var(--line);background:var(--wash);align-self:start;min-width:0}
-.change-file header{padding:7px 12px;font:12px/1.6 var(--mono);overflow-wrap:anywhere}
-.change-file pre{margin:0;border-top:1px solid var(--line);padding:10px 12px;max-height:230px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 var(--mono);background:var(--surface)}
-@media(max-width:760px){.review-sheet .suggestion{grid-template-columns:1fr;gap:10px}}
 
 /* Align the two organization tables to the same column edges. */
 .account-sheet .headrow { min-height:60px }
@@ -395,17 +389,21 @@ body[data-session-view="login"] #main {
 .tabs a{padding:4px 12px;border:0;border-radius:5px;font-size:13px;color:var(--muted)}
 .tabs a[aria-current]{background:var(--surface);color:var(--ink);font-weight:600;box-shadow:0 1px 3px #18243820}
 .review-sheet{overflow:hidden;padding:0}
-.review-sheet .suggestion{padding:18px 20px;align-items:start;gap:24px}
-.review-sheet .suggestion label{display:flex;align-items:baseline;gap:8px}
-.review-sheet .suggestion input{margin:0;align-self:flex-start;margin-top:4px}
+.review-sheet .suggestion{padding:16px 20px;overflow-wrap:anywhere}
+.review-sheet .suggestion label{display:flex;align-items:baseline;gap:8px;cursor:pointer}
+.review-sheet .suggestion input{margin:4px 0 0;align-self:flex-start;flex:none}
+.review-sheet .suggestion p{margin:6px 0 0 21px;color:var(--muted)}
+.review-empty{margin:0;padding:16px 20px;color:var(--muted)}
 .suggestion:has(:checked:enabled){background:#f8faff}
 .review-sheet .review-decision{padding:12px 20px;margin:0;background:#f7f8fa;justify-content:space-between}
 .review-decision [data-tally]{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
-.change-type{display:inline-block;margin-right:4px;padding:1px 6px;border-radius:4px;font:600 11px/1.6 var(--sans);background:var(--wash);color:var(--muted)}
+.change-type{display:inline-block;flex:none;padding:1px 6px;border-radius:4px;font:600 11px/1.6 var(--sans);background:var(--wash);color:var(--muted)}
 .change-type[data-type=add]{color:var(--ok);background:var(--ok-wash)}
 .change-type[data-type=modify]{color:var(--accent);background:var(--accent-wash)}
-.change-type[data-type=archive]{color:var(--warning);background:var(--warning-wash)}
-#approval-preview pre{overflow:auto;max-height:30rem}
+.change-type[data-type=archive],.change-type[data-type=delete]{color:var(--warning);background:var(--warning-wash)}
+.analysis-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.analysis-controls .actions{margin:0}
+#analysis-status,#chat-status{margin:0;color:var(--muted);font-size:13px}
 .workspace .chatpane{display:flex;flex-direction:column;padding:0;overflow:hidden}
 .chatpane h2{padding:12px 16px;font-size:14px;border-bottom:1px solid var(--line)}
 .chat-history{padding:0 16px;flex:1;overflow:auto;max-height:50vh}

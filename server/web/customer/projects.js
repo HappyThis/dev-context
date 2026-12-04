@@ -18,42 +18,37 @@ const runLabel = {
   queued: "等待处理", running: "处理中", ready: "待审批", approved: "已审批",
   completed: "已完成", failed: "处理失败", incomplete: "未完成", superseded: "已被替代",
 };
+const changeLabel = {
+  add: "新增知识", delete: "删除旧知识", archive: "归档知识", modify: "修改知识",
+};
 function decisionForm() {
   return { decisions: [...document.querySelectorAll("[data-choice]")].map(input => ({
     item: Number(input.dataset.choice), approved: input.checked,
   })) };
 }
 async function renderReport(p, requested, top, view) {
-  const [r, history] = await Promise.all([
-    requested ? api("/runs/" + encodeURIComponent(requested)) : null,
-    api("/projects/" + p.id + "/runs"),
-  ]);
+  const r = requested ? await api("/runs/" + encodeURIComponent(requested)) : null;
   if (view !== session.view) return;
   report = r?.project === p.id ? r : null;
+  if (report?.status === "superseded") {
+    $("main").innerHTML = top + permissionNote("此报告已失效", "请返回「项目知识」重新分析。");
+    return;
+  }
   const items = report?.suggestions || [];
   const canSubmit = p.can_approve && report?.status === "ready" && report.id === p.current_run;
   const draft = JSON.parse(sessionStorage.getItem("review." + report?.id) || "[]");
   const selected = new Set(report?.decisions ? report.decisions.filter(item => item.approved).map(item => item.item) : draft);
-  const runs = history.map(row => `<li><a href="${runLink(p.id, row.id)}">${esc(row.report_summary || (row.kind === "chat" ? "对话报告" : "轨迹分析"))}</a>
-    · ${esc(runLabel[row.status])} · ${esc(new Date(row.created).toLocaleString())}</li>`).join("");
-  const range = report?.occurred_from
-    ? `事件发生时间 ${new Date(report.occurred_from).toLocaleString()} 至 ${new Date(report.occurred_to).toLocaleString()}（不含结束）`
-    : report ? `事件范围 (${report.start_seq}, ${report.end_seq}]` : "";
   const cards = items.map((item, index) => `<article class="suggestion">
-    <div><label><input type="checkbox" data-choice="${index}" ${selected.has(index) ? "checked" : ""} ${canSubmit ? "" : "disabled"}>
-    <b>${esc(item.title)}</b></label><p>${esc(item.reason)}</p>
-    <details><summary>查看依据${item.evidence_seq == null ? " · 用户请求" : ` · 事件 ${esc(item.evidence_seq)}`}</summary><blockquote>${esc(item.quote)}</blockquote></details></div>
-    <div class="change-file"><header><strong class="change-type ${esc(item.action)}">${esc(({add:"新增", modify:"修改", archive:"归档"})[item.action])}</strong>
-    ${esc(item.path)}</header>${item.action === "archive" ? "" : `<pre>${esc(item.markdown)}</pre>`}</div></article>`).join("");
+    <label><input type="checkbox" data-choice="${index}" ${selected.has(index) ? "checked" : ""} ${canSubmit ? "" : "disabled"}>
+    <span class="change-type" data-type="${esc(item.action)}">${esc(changeLabel[item.action])}</span>
+    <b>${esc(item.title)}</b></label><p>${esc(item.reason)}</p></article>`).join("");
+  const empty = report?.status === "ready" ? "本次分析没有需要沉淀的知识。"
+    : report ? runLabel[report.status] : "暂无待审批的知识变更。";
   $("main").innerHTML = top
-    + (!p.can_approve ? permissionNote("仅可审阅", "你可以查看建议和依据。提交决定需要审批发布权限。") : "")
-    + (runs ? `<details class="sheet"><summary>历史报告</summary><ul>${runs}</ul></details>` : "")
-    + (report ? `<section class="sheet"><h2>${esc(report.report_summary || "分析报告")}</h2><p>${esc(runLabel[report.status])} · ${esc(range)}</p>
-        ${report.published_head ? `<p>知识版本 <code>${esc(report.published_head)}</code></p>` : ""}</section>` : "")
-    + `<section class="sheet review-sheet">${cards || "当前没有知识变更。"}
+    + (!p.can_approve && items.length ? permissionNote("仅可审阅", "提交决定需要审批发布权限。") : "")
+    + `<section class="sheet review-sheet" aria-label="知识变更">${cards || `<p class="review-empty">${esc(empty)}</p>`}
        ${canSubmit ? `<div class="actions review-decision"><span data-tally aria-live="polite"></span>
-       ${items.length ? button("预览所选版本", "previewApproval") : ""}${button("提交审批", "approve")}</div>` : ""}</section>
-       <section id="approval-preview" class="sheet" hidden></section>`;
+       ${button("提交审批", "approve")}</div>` : ""}</section>`;
   updateDecision();
 }
 export async function renderView(parts, view) {
@@ -107,10 +102,10 @@ export async function renderView(parts, view) {
   const top = `<div class="bar"><nav class="tabs" aria-label="项目视图">
     <a href="${link(p.id, "report")}" ${review ? 'aria-current="page"' : ""}>变更审批</a>
     <a href="${link(p.id)}" ${!review ? 'aria-current="page"' : ""}>项目知识</a>
-    </nav>${!review && canReview ? `<div class="actions">${button("按时间分析", "analyzeByTime")}${button("立即分析", "analyze")}</div>` : ""}</div>`;
+    </nav>${!review && canReview ? `<div class="analysis-controls"><p id="analysis-status" role="status" hidden></p><div class="actions">${button("按时间分析", "analyzeByTime")}${button("立即分析", "analyze")}</div></div>` : ""}</div>`;
   if (review) {
     if (canReview) await renderReport(p, parts[3] || p.current_run, top, view);
-    else $("main").innerHTML = top + permissionNote("暂无变更审阅权限", "查看建议和依据需要审阅权限。");
+    else $("main").innerHTML = top + permissionNote("暂无变更审阅权限", "查看知识变更需要审阅权限。");
     return;
   }
   const [knowledge, chat] = await Promise.all([
@@ -132,23 +127,28 @@ export async function renderView(parts, view) {
     + `<div class="workspace${canReview ? "" : " single-pane"}">${libraryReader(paths, activeFile, link(p.id), {customer: true})}
       ${canReview ? `<section class="chatpane"><h2>Agent 对话</h2><div class="chat-history">${chatHistory}</div>
       <div class="chat-compose"><label>当前文件 · ${esc(activeFile)}<textarea id="message" rows="3" placeholder="询问知识、分析轨迹或提出修改…"></textarea></label>
-      ${button("发送", "chat", true)}</div></section>` : ""}</div>`
-    + (canReview ? '<p id="progress" role="status"></p>' : "");
+      <p id="chat-status" role="status" hidden></p>
+      ${button("发送", "chat", true)}</div></section>` : ""}</div>`;
   $("preview").replaceChildren(markdown(files[activeFile] || "暂无知识正文。", files, link(p.id), activeFile));
   const pending = chat.findLast(turn => ["running", "queued"].includes(turn.status));
-  if (pending) watch(pending.id);
-  else if (p.active_run) watch(p.active_run);
+  if (p.active_run) watch(p.active_run, "analysis");
+  else if (pending) watch(pending.id, "chat");
 }
 
-function watch(id) {
+function watch(id, kind) {
   stream?.close();
   const source = new EventSource("/api/runs/" + id + "/stream");
   stream = source;
   const project = currentId;
+  const status = $(kind === "analysis" ? "analysis-status" : "chat-status");
+  if (status) {
+    status.hidden = false;
+    status.textContent = kind === "analysis" ? "正在分析，完成后会显示待审批的知识变更。" : "Agent 正在处理消息。";
+  }
+  if (kind === "analysis") {
+    document.querySelectorAll('[data-act="analyze"], [data-act="analyzeByTime"]').forEach(button => button.disabled = true);
+  }
   source.addEventListener("access-revoked", () => { source.close(); if (source === stream) session.render(); });
-  source.onmessage = event => {
-    if ($("progress")) $("progress").textContent = "处理中 · " + JSON.parse(event.data).type;
-  };
   source.addEventListener("end", async () => {
     source.close();
     try {
@@ -156,8 +156,8 @@ function watch(id) {
       if (source !== stream || currentId !== project) return;
       if (run.kind === "analysis" && run.status === "ready") location.hash = runLink(project, id);
       else await session.render();
-      if (run.status === "failed") notice("任务失败，请检查运行记录");
-      if (run.status === "incomplete") notice("达到运行上限，任务未完成");
+      if (run.status === "failed") notice("处理失败，请重试。");
+      if (run.status === "incomplete") notice("任务未能完成，请重试。");
     } catch (error) {
       notice(error.message);
     }
@@ -177,7 +177,6 @@ function updateDecision() {
 document.addEventListener("change", event => {
   if (event.target.dataset.choice === undefined) return;
   updateDecision();
-  $("approval-preview").hidden = true;
   sessionStorage.setItem("review." + report.id,
     JSON.stringify(decisionForm().decisions.filter(item => item.approved).map(item => item.item)));
 });
@@ -216,20 +215,11 @@ export async function handleAction(a) {
     sessionStorage.removeItem("review." + report.id);
     session.render();
   }
-  if (a === "previewApproval") {
-    const view = session.view, payload = decisionForm();
-    const preview = await api("/runs/" + report.id + "/preview", "POST", payload);
-    if (view !== session.view || JSON.stringify(payload) !== JSON.stringify(decisionForm())) return;
-    $("approval-preview").innerHTML = `<h2>所选版本预览</h2>${preview.changes.map(change =>
-      `<h3>${esc(change.path)}</h3><pre>${esc(change.diff)}</pre>`).join("") || "没有选中的变更。"}`;
-    $("approval-preview").hidden = false;
-  }
   const originView = session.view;
   if (a === "analyze") {
     const run = await api("/projects/" + currentId + "/analyze", "POST", {});
     if (originView !== session.view) return;
-    notice("已创建分析任务");
-    watch(run.id);
+    watch(run.id, "analysis");
   }
   if (a === "analyzeByTime") {
     const project = currentId;
@@ -248,7 +238,7 @@ export async function handleAction(a) {
       baseline: head, path: activeFile, message,
     });
     if (originView !== session.view) return;
-    watch(run.id);
+    watch(run.id, "chat");
     $("message").value = "";
   }
 }

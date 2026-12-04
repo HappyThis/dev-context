@@ -99,11 +99,22 @@ def revision_in_history(project, revision, head):
     return True
 
 
+KNOWLEDGE_DELETE_PREFIX = "Knowledge-Delete: "
+
+
 def archived_paths(project, head):
     if not head:
         return []
-    paths = git(project, "log", "--diff-filter=D", "--format=", "--name-only", "-z", head)
-    return sorted({path.strip("\n") for path in paths.decode().split("\0") if valid_path(path.strip("\n"))})
+    args = ("log", "--no-renames", "--diff-filter=D")
+    paths = git(project, *args, "--format=", "--name-only", "-z", head)
+    archived = []
+    for path in sorted({path.strip("\n") for path in paths.decode().split("\0")}):
+        if not valid_path(path) or PurePosixPath(path).name == "index.md" or file_at(project, head, path) is not None:
+            continue
+        message = git(project, *args, "-1", "--format=%B", head, "--", path).decode()
+        if f"{KNOWLEDGE_DELETE_PREFIX}{path}" not in message.splitlines():
+            archived.append(path)
+    return archived
 
 
 def file_revisions(project, head, path):

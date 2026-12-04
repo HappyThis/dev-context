@@ -34,8 +34,11 @@ def check(items, evidence):
             raise ValueError("建议与知识基线不符")
         if not item.title.strip() or not item.reason.strip() or not item.quote.strip():
             raise ValueError("建议缺少标题、原因或引用")
-        if item.action != "archive" and not item.markdown.strip():
-            raise ValueError("建议缺少完整文档")
+        if item.action in ("add", "modify"):
+            if not (item.non_code_context or "").strip():
+                raise ValueError("建议缺少代码以外的知识背景")
+            if not item.markdown.strip():
+                raise ValueError("建议缺少完整文档")
         if item.action == "modify" and item.markdown == known[path]:
             raise ValueError("建议未修改文档")
         if item.evidence_seq is None:

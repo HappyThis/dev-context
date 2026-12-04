@@ -2,13 +2,12 @@ import json
 import os
 import secrets
 from contextlib import asynccontextmanager
-from difflib import unified_diff
 from typing import Literal
 from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, model_validator
@@ -16,6 +15,7 @@ from psycopg.types.json import Jsonb
 from psycopg.errors import UniqueViolation
 
 from .core import (
+    KNOWLEDGE_DELETE_PREFIX,
     coverage,
     ROOT,
     connect,
@@ -245,6 +245,21 @@ def accounts(org: UUID, u=Depends(admin)):
     with connect() as c:
         return c.execute(
             "SELECT id,email,enabled FROM accounts WHERE org=%s ORDER BY email", (org,)
+        ).fetchall()
+
+
+@api.get("/api/accounts/search")
+def search_accounts(q: str = Query(min_length=1, max_length=254), u=Depends(admin)):
+    term = q.strip().lower()
+    if not term:
+        return []
+    with connect() as c:
+        return c.execute(
+            """SELECT a.id,a.email,a.enabled,o.id AS org_id,o.name AS org_name
+               FROM accounts a JOIN orgs o ON a.org=o.id
+               WHERE strpos(a.email,%s)>0
+               ORDER BY (a.email=%s) DESC,a.email LIMIT 50""",
+            (term, term),
         ).fetchall()
 
 
@@ -571,31 +586,6 @@ def report_decisions(report, body):
     return decisions
 
 
-def selected_changes(remote, docs, report, decisions):
-    selected = [report["suggestions"][item["item"]] for item in decisions if item["approved"]]
-    changes = {item["path"]: None if item["action"] == "archive" else item["markdown"] for item in selected}
-    return update_indexes(remote, docs, changes) if changes else changes
-
-
-@api.post("/api/runs/{run}/preview")
-def preview(run: UUID, body: Decision, u=Depends(customer)):
-    with connect() as c:
-        report = scoped_run(c, run, u["org"], u["id"])
-        project = scoped(c, report["project"], u["org"])
-    if report["status"] not in ("ready", "approved", "superseded"):
-        raise HTTPException(409, "审批报告尚未生成")
-    decisions = report_decisions(report, body)
-    docs = files_at(project["id"], report["baseline"])
-    changes = selected_changes(project["remote"], docs, report, decisions)
-    return {
-        "baseline": report["baseline"],
-        "changes": [{"path": path, "diff": "".join(unified_diff(
-            docs.get(path, "").splitlines(keepends=True), (text or "").splitlines(keepends=True),
-            fromfile=path if path in docs else "/dev/null", tofile=path if text is not None else "/dev/null",
-        ))} for path, text in sorted(changes.items())],
-    }
-
-
 @api.post("/api/runs/{run}/approve")
 def approve(run: UUID, body: Decision, u=Depends(customer)):
     with connect() as c:
@@ -613,11 +603,20 @@ def approve(run: UUID, body: Decision, u=Depends(customer)):
         ):
             raise HTTPException(409, "报告已变化，请重新查看")
         head = p["head"]
-        if any(item["approved"] for item in decisions):
+        selected = [r["suggestions"][item["item"]] for item in decisions if item["approved"]]
+        if selected:
             docs = files_at(p["id"], head)
-            changes = selected_changes(p["remote"], docs, r, decisions)
+            changes = {
+                item["path"]: None if item["action"] in ("archive", "delete") else item["markdown"]
+                for item in selected
+            }
+            changes = update_indexes(p["remote"], docs, changes)
             enforce_capacity({path: text for path, text in (docs | changes).items() if text is not None})
-            head = publish(p["id"], head, changes, "Approve " + str(run))
+            message = f"Approve {run}"
+            deleted = [f"{KNOWLEDGE_DELETE_PREFIX}{item['path']}" for item in selected if item["action"] == "delete"]
+            if deleted:
+                message += "\n\n" + "\n".join(deleted)
+            head = publish(p["id"], head, changes, message)
         cursor = p["cursor"]
         if r["kind"] == "analysis" and r["occurred_from"] is None:
             cursor = max(cursor, r["end_seq"])

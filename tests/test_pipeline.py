@@ -56,6 +56,20 @@ def test_trace_ingest_preserves_text_around_nuls(client):
     assert row["body"] == {"output": ["前␀后", {"key␀␀": r"\u0000", "key␀": "existing"}]}
 
 
+def test_admin_can_search_customer_email_across_organizations(client):
+    admin = auth(client, "admin@localhost", "integration-password")
+    org, user = tenant(client, admin, "target-a8c")
+    tenant(client, admin, "different")
+    endpoint = "/api/accounts/search"
+    assert client.get(endpoint, params={"q": "A8C"}, headers=user).status_code == 403
+    result = client.get(endpoint, params={"q": " A8C "}, headers=admin)
+    result.raise_for_status()
+    account, = result.json()
+    assert account["email"] == "target-a8c@example.test"
+    assert account["org_id"] == org and account["org_name"] == "target-a8c"
+    assert account["enabled"] and "password" not in account
+
+
 def test_trace_review_publish_and_isolation(client):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
@@ -96,6 +110,7 @@ def test_trace_review_publish_and_isolation(client):
         action="add",
         title="Keep order_id",
         reason="Downstream uses it",
+        non_code_context="The downstream team's settlement requirement comes from their request.",
         markdown="# Keep order_id",
         quote="Keep order_id",
         evidence_seq=seq,
@@ -128,8 +143,7 @@ def test_trace_review_publish_and_isolation(client):
     )
     approve = "/api/runs/" + new + "/approve"
     assert cl.post(approve, headers=user, json=decision()).status_code == 422
-    preview = cl.post(run_url + "/preview", headers=user, json=decision(True)).json()
-    assert {change["path"] for change in preview["changes"]} == {"index.md", "api/index.md", "api/compat.md"}
+    assert cl.post(run_url + "/preview", headers=user, json=decision(True)).status_code == 404
     result = cl.post(approve, headers=user, json=decision(True))
     assert result.status_code == 200, result.text
     assert cl.post(approve, headers=user, json=decision(True)).json() == result.json()
@@ -165,6 +179,20 @@ def test_trace_review_publish_and_isolation(client):
     )
     assert "api/index.md" not in cl.get(endpoint + "/knowledge", headers=user).json()["files"]
     assert "api/compat.md" in core.archived_paths(project, reply.json()["head"])
+    payload["event_id"] = "3"
+    cl.post("/api/traces", headers=user, json=payload).raise_for_status()
+    restore = make_run()
+    assert worker.once(lambda _: report(item))
+    restored = cl.post(f"/api/runs/{restore}/approve", headers=user, json=decision(True)).json()
+    assert "api/compat.md" not in core.archived_paths(project, restored["head"])
+    payload["event_id"] = "4"
+    cl.post("/api/traces", headers=user, json=payload).raise_for_status()
+    delete = make_run()
+    assert worker.once(lambda _: report(dict(item, action="delete", markdown="", non_code_context=None)))
+    removed = cl.post(f"/api/runs/{delete}/approve", headers=user, json=decision(True)).json()
+    assert "api/compat.md" not in core.files_at(project, removed["head"])
+    assert "api/compat.md" not in core.archived_paths(project, removed["head"])
+    assert core.file_at(project, restored["head"], "api/compat.md") == item["markdown"]
     env = next(p["id"] for p in projects if p["remote"] == "@environment")
     assign_reviewer(cl, admin, org, env, user)
     assert cl.post(f"/api/projects/{env}/analyze", headers=user, json={}).status_code == 202
@@ -189,7 +217,8 @@ def test_chat_uses_the_same_approval_and_checks_baseline(client):
     run = cl.post(path + "/chat", headers=user, json=draft).json()["id"]
     assert cl.post(path + "/chat", headers=user, json=draft).status_code == 409
     item = dict(path="network/vpn.md", action="add", title="VPN", reason="Requested rule",
-                markdown="# VPN", quote="Add the VPN rule", evidence_seq=None)
+                markdown="# VPN", quote="Add the VPN rule", evidence_seq=None,
+                non_code_context="Company access rules were given directly by the user.")
     assert worker.once(lambda _: report(item, message="Report ready"))
     assert not cl.get(path + "/knowledge", headers=user).json()["files"]
     turn = cl.get(path + "/chat", headers=user).json()[0]
@@ -214,6 +243,7 @@ def test_git_identities_and_evidence():
         action="add",
         title="test",
         reason="test",
+        non_code_context="An external constraint.",
         markdown="ok",
         evidence_seq=1,
         quote="missing",
@@ -221,6 +251,10 @@ def test_git_identities_and_evidence():
     with pytest.raises(ValueError):
         worker.check([Suggestion.model_validate(suggestion)], SimpleNamespace(
             documents={}, trace=lambda seq: {"seq": seq, "body": {"prompt": "unrelated"}},
+        ))
+    with pytest.raises(ValueError, match="代码以外"):
+        worker.check([Suggestion.model_validate(dict(suggestion, non_code_context=None))], SimpleNamespace(
+            documents={}, trace=lambda seq: {"seq": seq, "body": {"prompt": "missing"}},
         ))
 
 

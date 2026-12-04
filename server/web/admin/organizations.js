@@ -54,6 +54,36 @@ async function readAdminLibrary(parts, view, organizations) {
     if (view === session.view) $("main").innerHTML = `<p class="sheet" role="alert">${esc(error.message)}</p>`;
   }
 }
+
+function bindAccountSearch(view) {
+  const form = $("account-search"), results = $("account-search-results");
+  let search = 0;
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const query = form.elements.email.value.trim();
+    const searchId = ++search;
+    if (!query) {
+      results.replaceChildren();
+      return;
+    }
+    results.innerHTML = '<p role="status">正在搜索客户账号…</p>';
+    try {
+      const users = await api("/accounts/search?q=" + encodeURIComponent(query));
+      if (view !== session.view || searchId !== search) return;
+      results.innerHTML = users.length
+        ? `<div class="table-scroll" role="region" aria-label="客户账号搜索结果"><table class="accounts search-results">
+          <thead><tr><th>登录邮箱</th><th>所属组织</th><th>账号状态</th><th>操作</th></tr></thead>
+          <tbody>${users.map(user => `<tr><td>${esc(user.email)}</td><td>${esc(user.org_name)}</td>
+            <td><span class="account-status" data-enabled="${user.enabled}">${user.enabled ? "已启用" : "已停用"}</span></td>
+            <td><a href="#orgs/${encodeURIComponent(user.org_id)}/${encodeURIComponent(user.id)}" aria-label="查看账号 ${esc(user.email)}">查看账号</a></td></tr>`).join("")}</tbody>
+          </table></div>`
+        : '<p role="status">没有找到匹配的客户账号。</p>';
+    } catch (error) {
+      if (view === session.view && searchId === search) results.innerHTML = `<p role="alert">${esc(error.message)}</p>`;
+    }
+  };
+}
+
 export async function renderView(parts, view) {
   const area = parts[0];
   const os = await api("/orgs");
@@ -63,7 +93,7 @@ export async function renderView(parts, view) {
     await readAdminLibrary(parts, view, os);
     return;
   }
-  const previousOrg = activeOrg || sessionStorage.getItem("dc.live.org." + session.account.id);
+  const previousOrg = parts[1] || activeOrg || sessionStorage.getItem("dc.live.org." + session.account.id);
   activeOrg = os.find(o => o.id === previousOrg)?.id || os[0]?.id;
   if (activeOrg) sessionStorage.setItem("dc.live.org." + session.account.id, activeOrg);
   const [users, libraries] = activeOrg
@@ -90,11 +120,27 @@ export async function renderView(parts, view) {
       </div>
     </div>` : "";
   $("main").innerHTML =
-    `<div class="org-tools">${organizationControl}${button("新建组织", "newOrg")}</div>
+    `<section class="sheet account-search">
+      <form id="account-search" role="search">
+        <label for="account-email-search">按邮箱搜索客户</label>
+        <input id="account-email-search" name="email" type="search" maxlength="254" placeholder="输入完整或部分邮箱" required>
+        <button class="btn" type="submit">搜索</button>
+      </form>
+      <div id="account-search-results"></div>
+    </section>
+    <div class="org-tools">${organizationControl}${button("新建组织", "newOrg")}</div>
     <section class="sheet account-sheet"><div class="headrow"><h2>客户账号</h2>${activeOrg ? button("添加客户", "newUser", true) : ""}</div>
-    ${users.length ? `<div class="table-scroll" role="region" aria-label="客户账号列表" ${users.length > 8 ? 'tabindex="0"' : ""}><table class="accounts"><thead><tr><th>登录邮箱</th><th>账号状态</th><th>操作</th></tr></thead><tbody>${users.map(u => `<tr><td>${esc(u.email)}</td><td><span class="account-status" data-enabled="${u.enabled}">${u.enabled ? "已启用" : "已停用"}</span></td><td>${button(u.enabled ? "停用" : "启用", "status/" + u.id + "/" + !u.enabled)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">${activeOrg ? "此组织还没有客户账号。" : "创建组织后即可添加客户账号。"}</p>`}</section>`;
+    ${users.length ? `<div class="table-scroll" role="region" aria-label="客户账号列表" ${users.length > 8 ? 'tabindex="0"' : ""}><table class="accounts"><thead><tr><th>登录邮箱</th><th>账号状态</th><th>操作</th></tr></thead><tbody>${users.map(u => `<tr id="account-${esc(u.id)}" tabindex="-1"><td>${esc(u.email)}</td><td><span class="account-status" data-enabled="${u.enabled}">${u.enabled ? "已启用" : "已停用"}</span></td><td>${button(u.enabled ? "停用" : "启用", "status/" + u.id + "/" + !u.enabled)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">${activeOrg ? "此组织还没有客户账号。" : "创建组织后即可添加客户账号。"}</p>`}</section>`;
+  bindAccountSearch(view);
   if (selectedOrg) bindOrgPicker();
   if (activeOrg) $("main").append(reviewerList(activeOrg, libraries, users));
+  if (parts[2]) {
+    const row = $("account-" + parts[2]);
+    if (row) {
+      row.scrollIntoView({ block: "nearest" });
+      requestAnimationFrame(() => { if (view === session.view) row.focus({ preventScroll: true }); });
+    }
+  }
   return;
 }
 
@@ -135,6 +181,7 @@ function bindOrgPicker() {
     trigger.focus();
     if (activeOrg === option.dataset.org) return;
     activeOrg = option.dataset.org;
+    history.replaceState(null, "", "#orgs/" + activeOrg);
     await session.render();
     $("org")?.focus();
   };
@@ -151,6 +198,7 @@ export async function handleAction(a) {
     ask("新建组织", [["name", "组织名称"]], async v => {
       const org = await api("/orgs", "POST", v);
       activeOrg = org.id;
+      history.replaceState(null, "", "#orgs/" + activeOrg);
     });
   if (a === "newUser")
     ask(
