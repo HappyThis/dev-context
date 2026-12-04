@@ -3,6 +3,7 @@
 .env
 __pycache__/
 .pytest_cache/
+.ruff_cache/
 target/
 node_modules/
 .DS_Store

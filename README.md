@@ -65,7 +65,10 @@ apps/desktop/           Tauri 桌面应用与更新控制
 integrations/codex/     可安装的 Codex 插件
 analysis/skills/        两类 Agent 共用的分析 Skill
 server/                 API、PostgreSQL 数据模型、Git 发布、Worker
-server/web/             使用真实 API 的联调工作台和管理端
+server/web/app.js       Web 登录态、导航和路由入口
+server/web/admin/       管理端组织、客户账号、知识库权限
+server/web/customer/    客户项目、审批、知识编辑与 Agent 对话
+server/web/shared/      共用登录、API 请求、阅读器与基础样式
 prototypes/             归档的管理端、客户端和 Gateway 静态原型
 tests/                  权限、队列、幂等、版本竞争和发布回归测试
 ```
