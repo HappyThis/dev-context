@@ -1,5 +1,4 @@
 FROM ghcr.io/astral-sh/uv:0.11.8 AS uv
-FROM docker:26.1.3-cli AS docker-cli
 
 FROM python:3.11-slim-bookworm AS backend
 RUN apt-get update \
@@ -16,7 +15,6 @@ COPY server/ server/
 COPY analysis/ analysis/
 
 FROM backend AS worker
-COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 CMD ["python", "-m", "server.worker"]
 
 FROM backend AS api

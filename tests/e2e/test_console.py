@@ -58,6 +58,7 @@ def test_select_reviewers_approve_and_retrieve(console_url, client):
     trace = client.post("/api/traces", json={
         "remotes": [remote], "session_id": "e2e", "event_id": "turn1",
         "kind": "UserPromptSubmit", "body": {"prompt": "结算使用订单号对账"},
+        "occurred_at": "2026-12-04T00:00:00Z",
     })
     trace.raise_for_status()
     project = next(p["id"] for p in client.get("/api/projects").json() if p["remote"].endswith("/orders"))
@@ -88,20 +89,43 @@ def test_select_reviewers_approve_and_retrieve(console_url, client):
             pw.expect(dialog).not_to_be_visible()
 
             # The real queue, approval and publication use a deterministic analysis result.
-            client.post(f"/api/projects/{project}/analyze").raise_for_status()
-            assert worker.once(lambda _: [{
+            client.post(f"/api/projects/{project}/analyze", json={}).raise_for_status()
+            assert worker.once(lambda _: {"message": "", "report_summary": "结算兼容要求", "suggestions": [{
                 "path": "api/orders.md", "action": "add", "title": "保留订单号", "reason": "兼容结算",
                 "markdown": "# 对账字段", "quote": "使用订单号", "evidence_seq": trace.json()["seq"],
-            }])
+            }, {
+                "path": "api/extra.md", "action": "add", "title": "其他建议", "reason": "用于验证整份表单",
+                "markdown": "# 未采纳", "quote": "使用订单号", "evidence_seq": trace.json()["seq"],
+            }]})
             customer.reload()
             customer.get_by_role("checkbox", name="保留订单号").check()
+            customer.get_by_role("button", name="预览所选版本").click()
+            pw.expect(customer.locator("#approval-preview")).to_contain_text("api/orders.md")
+            pw.expect(customer.locator("#approval-preview")).not_to_contain_text("api/extra.md")
             customer.get_by_role("button", name="提交审批", exact=True).click()
             pw.expect(customer.get_by_role("checkbox", name="保留订单号")).to_be_disabled()
             customer.get_by_role("link", name="项目知识", exact=True).click()
-            customer.get_by_role("link", name="orders.md", exact=True).click()
+            customer.locator("#preview").get_by_role("link", name="api", exact=True).click()
+            customer.locator("#preview").get_by_role("link", name="orders.md", exact=True).click()
             pw.expect(customer.get_by_role("heading", name="对账字段")).to_be_visible()
             result = client.get("/api/search", params={"repository": remote, "q": "对账字段"})
             assert [r["path"] for r in result.json()] == ["api/orders.md"]
+            customer.locator("#message").fill("补充订单号适用范围")
+            with customer.expect_response(lambda response: response.url.endswith("/chat") and response.request.method == "POST") as sent:
+                customer.get_by_role("button", name="发送", exact=True).click()
+            assert sent.value.status == 202
+            assert worker.once(lambda _: {"message": "已整理待审建议", "report_summary": "订单号适用范围", "suggestions": [{
+                "path": "api/orders.md", "action": "modify", "title": "补充适用范围", "reason": "用户提出补充",
+                "markdown": "# 对账字段\n限财务结算", "quote": "补充订单号适用范围", "evidence_seq": None,
+            }]})
+            customer.get_by_role("link", name="查看审批报告", exact=True).click()
+            customer.get_by_role("checkbox", name="补充适用范围").check()
+            customer.get_by_role("button", name="提交审批", exact=True).click()
+            pw.expect(customer.get_by_role("checkbox", name="补充适用范围")).to_be_disabled()
+            customer.get_by_role("link", name="项目知识", exact=True).click()
+            customer.locator("#preview").get_by_role("link", name="api", exact=True).click()
+            customer.locator("#preview").get_by_role("link", name="orders.md", exact=True).click()
+            pw.expect(customer.get_by_text("限财务结算", exact=True)).to_be_visible()
             admin.get_by_role("button", name="退出", exact=True).click()
             pw.expect(admin.get_by_role("heading", name="登录平台管理后台")).to_be_visible()
             customer.reload()

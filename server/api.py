@@ -2,6 +2,7 @@ import json
 import os
 import secrets
 from contextlib import asynccontextmanager
+from difflib import unified_diff
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -10,7 +11,7 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool, model_validator
 from psycopg.types.json import Jsonb
 from psycopg.errors import UniqueViolation
 
@@ -19,8 +20,10 @@ from .core import (
     ROOT,
     connect,
     files_at,
+    migrate_published_knowledge,
     normalize_remote,
     publish,
+    update_indexes,
     token_hash,
     valid_path,
 )
@@ -31,7 +34,17 @@ hasher = PasswordHasher()
 @asynccontextmanager
 async def lifespan(app):
     with connect() as c:
+        c.execute("SELECT pg_advisory_xact_lock(hashtext(current_schema() || ':devcontext:migrate'))")
         c.execute((ROOT / "server/schema.sql").read_text())
+        for migration in sorted((ROOT / "server/migrations").glob("*.sql")):
+            applied = c.execute(
+                "INSERT INTO schema_migrations VALUES(%s) ON CONFLICT DO NOTHING RETURNING version",
+                (migration.name,),
+            ).fetchone()
+            if applied:
+                c.execute(migration.read_text(encoding="utf-8"))
+                if migration.name == "001-agent.sql":
+                    migrate_published_knowledge(c)
         if os.getenv("DEVCONTEXT_ADMIN_PASSWORD"):
             c.execute(
                 "INSERT INTO accounts(id,email,password) VALUES(%s,%s,%s) ON CONFLICT(email) DO NOTHING",
@@ -285,6 +298,7 @@ class Event(BaseModel):
     event_id: str = Field(min_length=1, max_length=256)
     kind: str = Field(min_length=1, max_length=80)
     remotes: list[str] = Field(min_length=1, max_length=64)
+    occurred_at: AwareDatetime
     body: dict
 
 
@@ -298,9 +312,9 @@ def ingest(e: Event, u=Depends(customer)):
         # Serialize allocation of coverage sequence numbers through commit within an org.
         c.execute("SELECT id FROM orgs WHERE id=%s FOR UPDATE", (u["org"],))
         record = c.execute(
-            """INSERT INTO events(org,session_id,event_id,kind,body,roots) VALUES(%s,%s,%s,%s,%s,%s)
+            """INSERT INTO events(org,session_id,event_id,kind,body,roots,occurred_at) VALUES(%s,%s,%s,%s,%s,%s,%s)
           ON CONFLICT(org,session_id,event_id) DO NOTHING RETURNING seq""",
-            (u["org"], e.session_id, e.event_id, e.kind, Jsonb(e.body), Jsonb(roots)),
+            (u["org"], e.session_id, e.event_id, e.kind, Jsonb(e.body), Jsonb(roots), e.occurred_at),
         ).fetchone()
         if not record:
             return {"duplicate": True}
@@ -441,20 +455,34 @@ def search(repository: str, q: str = "", u=Depends(customer)):
     ]
 
 
+class AnalysisWindow(BaseModel):
+    occurred_from: AwareDatetime | None = None
+    occurred_to: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def ordered_window(self):
+        if (self.occurred_from is None) != (self.occurred_to is None):
+            raise ValueError("请同时指定分析开始和结束时间")
+        if self.occurred_from is not None and self.occurred_from >= self.occurred_to:
+            raise ValueError("分析结束时间须晚于开始时间")
+        return self
+
+
 @api.post("/api/projects/{id}/analyze", status_code=202)
-def analyze(id: UUID, u=Depends(customer)):
+def analyze(id: UUID, window: AnalysisWindow, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"], True)
         require_access(c, id, u["id"], "review")
         end = coverage(c, p)
-        if end <= p["cursor"]:
+        start = p["cursor"] if window.occurred_from is None else 0
+        if end <= start:
             raise HTTPException(409, "没有待分析的增量")
         generation = p["generation"] + 1
         c.execute("UPDATE projects SET generation=%s WHERE id=%s", (generation, id))
         return c.execute(
-            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status)
-          VALUES(%s,%s,%s,%s,%s,%s,'queued') RETURNING id,status""",
-            (uuid4(), id, generation, p["head"], p["cursor"], end),
+            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,occurred_from,occurred_to,status,actor)
+          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s) RETURNING id,status""",
+            (uuid4(), id, generation, p["head"], start, end, window.occurred_from, window.occurred_to, u["id"]),
         ).fetchone()
 
 
@@ -463,9 +491,11 @@ def scoped_run(c, run, org, actor):
         "SELECT r.* FROM runs r JOIN projects p ON p.id=r.project WHERE r.id=%s AND p.org=%s",
         (run, org),
     ).fetchone()
-    if not row or (row["kind"] == "chat" and row["actor"] != actor):
+    if not row or (row["kind"] == "chat" and row["actor"] != actor and not row["suggestions"]):
         raise HTTPException(404)
     require_access(c, row["project"], actor, "review")
+    if row["kind"] == "chat" and row["actor"] != actor:
+        row = row | {"request": None, "reply": None}
     return row
 
 
@@ -485,17 +515,18 @@ def progress(run: UUID, after: int = 0, u=Depends(customer)):
         ).fetchall()
 
 
-def update_index(remote, docs):
-    # Preserve the human-maintained introduction when refreshing managed links.
-    intro = (
-        docs.get("index.md", "# " + remote)
-        .split("<!-- devcontext:files -->")[0]
-        .rstrip()
-    )
-    links = "\n".join(
-        f"- [{path}]({path})" for path in sorted(docs) if path != "index.md"
-    )
-    return intro + "\n\n<!-- devcontext:files -->\n" + links + "\n"
+@api.get("/api/projects/{id}/runs")
+def project_runs(id: UUID, offset: int = 0, u=Depends(customer)):
+    with connect() as c:
+        scoped(c, id, u["org"])
+        require_access(c, id, u["id"], "review")
+        return c.execute(
+            """SELECT id, kind, status, created, occurred_from, occurred_to, start_seq, end_seq,
+                      report_summary, COALESCE(jsonb_array_length(suggestions), 0) AS items, published_head
+               FROM runs WHERE project=%s AND (kind='analysis' OR jsonb_array_length(suggestions)>0)
+               ORDER BY created DESC, id DESC LIMIT 50 OFFSET %s""",
+            (id, max(0, offset)),
+        ).fetchall()
 
 
 def enforce_capacity(docs):
@@ -505,8 +536,45 @@ def enforce_capacity(docs):
         raise HTTPException(409, "活跃知识库超过容量上限，需要合并或归档")
 
 
+class ItemDecision(BaseModel):
+    item: int = Field(ge=0, strict=True)
+    approved: StrictBool
+
+
 class Decision(BaseModel):
-    accepted: list[int]
+    decisions: list[ItemDecision]
+
+
+def report_decisions(report, body):
+    decisions = [item.model_dump() for item in sorted(body.decisions, key=lambda item: item.item)]
+    if [item["item"] for item in decisions] != list(range(len(report["suggestions"] or []))):
+        raise HTTPException(422, "请一次提交全部条目的审批决定")
+    return decisions
+
+
+def selected_changes(remote, docs, report, decisions):
+    selected = [report["suggestions"][item["item"]] for item in decisions if item["approved"]]
+    changes = {item["path"]: None if item["action"] == "archive" else item["markdown"] for item in selected}
+    return update_indexes(remote, docs, changes) if changes else changes
+
+
+@api.post("/api/runs/{run}/preview")
+def preview(run: UUID, body: Decision, u=Depends(customer)):
+    with connect() as c:
+        report = scoped_run(c, run, u["org"], u["id"])
+        project = scoped(c, report["project"], u["org"])
+    if report["status"] not in ("ready", "approved", "superseded"):
+        raise HTTPException(409, "审批报告尚未生成")
+    decisions = report_decisions(report, body)
+    docs = files_at(project["id"], report["baseline"])
+    changes = selected_changes(project["remote"], docs, report, decisions)
+    return {
+        "baseline": report["baseline"],
+        "changes": [{"path": path, "diff": "".join(unified_diff(
+            docs.get(path, "").splitlines(keepends=True), (text or "").splitlines(keepends=True),
+            fromfile=path if path in docs else "/dev/null", tofile=path if text is not None else "/dev/null",
+        ))} for path, text in sorted(changes.items())],
+    }
 
 
 @api.post("/api/runs/{run}/approve")
@@ -516,59 +584,53 @@ def approve(run: UUID, body: Decision, u=Depends(customer)):
         p = scoped(c, r["project"], u["org"], True)
         require_access(c, p["id"], u["id"], "approve")
         r = scoped_run(c, run, u["org"], u["id"])
-        chosen = sorted(set(body.accepted))
-        if r["status"] == "approved" and r["accepted"] == chosen:
-            return {"published": True, "accepted": chosen}
+        decisions = report_decisions(r, body)
+        if r["status"] == "approved" and r["decisions"] == decisions:
+            return {"head": r["published_head"], "decisions": decisions}
         if (
             r["status"] != "ready"
             or p["current_run"] != run
             or r["baseline"] != p["head"]
         ):
             raise HTTPException(409, "报告已变化，请重新查看")
-        items = r["suggestions"]
-        if any(i < 0 or i >= len(items) for i in chosen):
-            raise HTTPException(422, "建议编号无效")
-        changes = {
-            items[i]["path"]: items[i]["markdown"]
-            if items[i]["action"] != "archive"
-            else None
-            for i in chosen
-        }
         head = p["head"]
-        if changes:
+        if any(item["approved"] for item in decisions):
             docs = files_at(p["id"], head)
-            for path, value in changes.items():
-                if value is None:
-                    docs.pop(path, None)
-                else:
-                    docs[path] = value
-            changes["index.md"] = update_index(p["remote"], docs)
-            enforce_capacity(docs | {"index.md": changes["index.md"]})
+            changes = selected_changes(p["remote"], docs, r, decisions)
+            enforce_capacity({path: text for path, text in (docs | changes).items() if text is not None})
             head = publish(p["id"], head, changes, "Approve " + str(run))
+        cursor = p["cursor"]
+        if r["kind"] == "analysis" and r["occurred_from"] is None:
+            cursor = max(cursor, r["end_seq"])
         c.execute(
             "UPDATE projects SET head=%s,cursor=%s,generation=generation+1 WHERE id=%s",
-            (head, r["end_seq"], p["id"]),
+            (head, cursor, p["id"]),
         )
         c.execute(
-            "UPDATE runs SET status='approved',accepted=%s WHERE id=%s",
-            (Jsonb(chosen), run),
+            """UPDATE runs SET status='approved',decisions=%s,approved_by=%s,approved_at=now(),published_head=%s
+               WHERE id=%s""",
+            (Jsonb(decisions), u["id"], head, run),
         )
+        c.execute("INSERT INTO run_events(run,body) VALUES(%s,%s)", (run, Jsonb({"type": "report.approved", "head": head})))
         end = coverage(c, p)
         in_flight = c.execute(
-            "SELECT id FROM runs WHERE project=%s AND kind='analysis' AND status IN ('queued','running') LIMIT 1",
+            """SELECT id,actor FROM runs WHERE project=%s AND kind='analysis' AND occurred_from IS NULL
+               AND status IN ('queued','running') ORDER BY created DESC LIMIT 1""",
             (p["id"],),
         ).fetchone()
-        if in_flight and end > r["end_seq"]:
+        if in_flight:
             c.execute(
-                "UPDATE runs SET status='superseded',finished=now() WHERE project=%s AND kind='analysis' AND status='queued'",
+                """UPDATE runs SET status='superseded',finished=now() WHERE project=%s AND kind='analysis'
+                   AND occurred_from IS NULL AND status='queued'""",
                 (p["id"],),
             )
-            c.execute(
-                """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status)
-                VALUES(%s,%s,%s,%s,%s,%s,'queued')""",
-                (uuid4(), p["id"], p["generation"] + 1, head, r["end_seq"], end),
-            )
-        return {"head": head, "accepted": chosen}
+            if end > cursor:
+                c.execute(
+                    """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,actor)
+                       VALUES(%s,%s,%s,%s,%s,%s,'queued',%s)""",
+                    (uuid4(), p["id"], p["generation"] + 1, head, cursor, end, in_flight["actor"]),
+                )
+        return {"head": head, "decisions": decisions}
 
 
 class ChangePassword(BaseModel):
@@ -593,35 +655,9 @@ def password_change(body: ChangePassword, u=Depends(customer)):
     return {"saved": True}
 
 
-class Document(BaseModel):
+class ChatInput(AnalysisWindow):
     baseline: str
     path: str
-    markdown: str = Field(max_length=100000)
-
-
-@api.put("/api/projects/{id}/file")
-def save_document(id: UUID, body: Document, u=Depends(customer)):
-    if not valid_path(body.path):
-        raise HTTPException(422, "无效的 Markdown 路径")
-    with connect() as c:
-        p = scoped(c, id, u["org"], True)
-        require_access(c, id, u["id"], "approve")
-        if body.baseline != p["head"]:
-            raise HTTPException(409, "知识版本已更新，请重新核对草稿")
-        changes = {body.path: body.markdown}
-        docs = files_at(id, p["head"])
-        if body.path != "index.md" and body.path not in docs:
-            changes["index.md"] = update_index(p["remote"], docs | changes)
-        enforce_capacity(docs | changes)
-        head = publish(id, p["head"], changes, "Save " + body.path)
-        c.execute(
-            "UPDATE projects SET head=%s,generation=generation+1,current_run=NULL WHERE id=%s",
-            (head, id),
-        )
-    return {"head": head}
-
-
-class ChatInput(Document):
     message: str = Field(min_length=1, max_length=12000)
 
 
@@ -639,21 +675,21 @@ def chat(id: UUID, body: ChatInput, u=Depends(customer)):
             (id, u["id"]),
         ).fetchone():
             raise HTTPException(409, "上一轮仍在处理")
-        cutoff = c.execute(
-            "SELECT coalesce(max(seq),0) AS n FROM events WHERE org=%s", (u["org"],)
-        ).fetchone()["n"]
+        cutoff = coverage(c, p)
         run = uuid4()
         c.execute(
-            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,kind,actor,request)
-          VALUES(%s,%s,%s,%s,0,%s,'queued','chat',%s,%s)""",
+            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,occurred_from,occurred_to,status,kind,actor,request)
+          VALUES(%s,%s,%s,%s,0,%s,%s,%s,'queued','chat',%s,%s)""",
             (
                 run,
                 id,
                 p["generation"],
                 p["head"],
                 cutoff,
+                body.occurred_from,
+                body.occurred_to,
                 u["id"],
-                Jsonb(body.model_dump()),
+                Jsonb({"path": body.path, "message": body.message}),
             ),
         )
     return {"id": run, "status": "queued"}
@@ -665,7 +701,8 @@ def conversation(id: UUID, u=Depends(customer)):
         scoped(c, id, u["org"])
         require_access(c, id, u["id"], "review")
         return c.execute(
-            "SELECT id,request,reply,status FROM runs WHERE project=%s AND actor=%s AND kind='chat' ORDER BY created",
+            """SELECT id,request,reply,status,COALESCE(jsonb_array_length(suggestions),0)>0 AS has_report
+               FROM runs WHERE project=%s AND actor=%s AND kind='chat' ORDER BY created""",
             (id, u["id"]),
         ).fetchall()
 

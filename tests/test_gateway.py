@@ -31,7 +31,7 @@ def wait_for(predicate):
 
 
 def test_offline_replay_and_multiroot(tmp_path):
-    binary = Path("apps/gateway/target/debug") / (
+    binary = Path(os.environ.get("CARGO_TARGET_DIR", "apps/gateway/target")) / "debug" / (
         "devcontext-gateway.exe" if os.name == "nt" else "devcontext-gateway"
     )
     if not binary.exists():
@@ -137,12 +137,16 @@ def test_offline_replay_and_multiroot(tmp_path):
         hook()
         hook()
         assert httpx.get(endpoint + "/status").json()["queued"] == 1
+        with sqlite3.connect(tmp_path / "data" / "gateway.sqlite") as db:
+            payload, captured = db.execute("SELECT q.payload,a.captured FROM queue q JOIN activity a USING(backend,org,event_key)").fetchone()
+            assert json.loads(payload)["occurred_at"] == captured
         subprocess.run([str(binary), "stop"], env=env, check=True)
         p.wait(timeout=5)
         online.set()
         p = start()
         wait_for(lambda: httpx.get(endpoint + "/status").json()["queued"] == 0)
         assert len(captures) == 1 and len(captures[0]["remotes"]) == 2
+        assert captures[0]["occurred_at"] == captured
         assert len(httpx.get(endpoint + "/status").json()["repositories"]) == 2
         assert httpx.post(endpoint + "/capture", json={}).status_code == 403
         hook("unmapped-thread", tmp_path / "orders")

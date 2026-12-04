@@ -48,7 +48,7 @@ async function readAdminLibrary(parts, view, organizations) {
       : '<section class="sheet empty">该知识库暂无已发布的文档。</section>';
     if (paths.length) {
       const body = Object.hasOwn(library.files, path) ? library.files[path] || "此文件为空。" : "该文件不存在。";
-      $("published-file").replaceChildren(markdown(body, library.files, base));
+      $("published-file").replaceChildren(markdown(body, library.files, base, path));
     }
   } catch (error) {
     if (view === session.view) $("main").innerHTML = `<p class="sheet" role="alert">${esc(error.message)}</p>`;

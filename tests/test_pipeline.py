@@ -1,5 +1,16 @@
+from types import SimpleNamespace
+
 import pytest
 from server import core, worker
+from server.agent import Suggestion
+
+
+def report(*items, message=""):
+    return {"suggestions": list(items), "report_summary": "analysis", "message": message}
+
+
+def decision(*approved):
+    return {"decisions": [{"item": i, "approved": value} for i, value in enumerate(approved)]}
 
 
 def auth(cl, email, password):
@@ -42,6 +53,7 @@ def test_trace_review_publish_and_isolation(client):
         kind="UserPromptSubmit",
         event_id="1",
         session_id="s",
+        occurred_at="2026-12-04T12:00:00Z",
     )
     seq = cl.post("/api/traces", headers=user, json=payload).json()["seq"]
     assert cl.post("/api/traces", headers=user, json=payload).json()["duplicate"]
@@ -51,8 +63,8 @@ def test_trace_review_publish_and_isolation(client):
     endpoint = f"/api/projects/{project}"
     assert cl.get(endpoint + "/knowledge", headers=other).status_code == 404
     assert cl.post("/api/orgs", headers=user, json={"name": "no"}).status_code == 403
-    make_run = lambda: cl.post(endpoint + "/analyze", headers=user).json()["id"]
-    assert cl.post(endpoint + "/analyze", headers=user).status_code == 403
+    make_run = lambda: cl.post(endpoint + "/analyze", headers=user, json={}).json()["id"]
+    assert cl.post(endpoint + "/analyze", headers=user, json={}).status_code == 403
     account = cl.get("/api/me", headers=user).json()["id"]
     access = f"/api/orgs/{org}/projects/{project}/access"
     def set_role(role):
@@ -70,8 +82,8 @@ def test_trace_review_publish_and_isolation(client):
         evidence_seq=seq,
     )
     for _ in (old, new):
-        assert worker.once(lambda r: [item])
-    assert cl.post("/api/runs/" + new + "/approve", headers=user, json={"accepted": [0]}).status_code == 403
+        assert worker.once(lambda _: report(item))
+    assert cl.post("/api/runs/" + new + "/approve", headers=user, json=decision(True)).status_code == 403
     run_url = "/api/runs/" + new
     assert cl.get(run_url, headers=user).json()["suggestions"] == [item]
     for role in ["none", "read"]:
@@ -91,15 +103,17 @@ def test_trace_review_publish_and_isolation(client):
     assert cl.get("/api/runs/" + old, headers=user).json()["status"] == "superseded"
     assert (
         cl.post(
-            "/api/runs/" + old + "/approve", headers=user, json={"accepted": [0]}
+            "/api/runs/" + old + "/approve", headers=user, json=decision(True)
         ).status_code
         == 409
     )
     approve = "/api/runs/" + new + "/approve"
-    assert cl.post(approve, headers=user, json={"accepted": [1]}).status_code == 422
-    result = cl.post(approve, headers=user, json={"accepted": [0]})
+    assert cl.post(approve, headers=user, json=decision()).status_code == 422
+    preview = cl.post(run_url + "/preview", headers=user, json=decision(True)).json()
+    assert {change["path"] for change in preview["changes"]} == {"index.md", "api/index.md", "api/compat.md"}
+    result = cl.post(approve, headers=user, json=decision(True))
     assert result.status_code == 200, result.text
-    assert cl.post(approve, headers=user, json={"accepted": [0]}).status_code == 200
+    assert cl.post(approve, headers=user, json=decision(True)).json() == result.json()
     assert (
         cl.get(
             "/api/search", headers=user, params={"repository": remotes[0], "q": "Keep"}
@@ -113,13 +127,13 @@ def test_trace_review_publish_and_isolation(client):
     assert not cl.get(
         "/api/search", headers=other, params={"repository": remotes[0], "q": "Keep"}
     ).json()
-    assert cl.post(endpoint + "/analyze", headers=user).status_code == 409
+    assert cl.post(endpoint + "/analyze", headers=user, json={}).status_code == 409
     payload["event_id"] = "2"
     cl.post("/api/traces", headers=user, json=payload)
     delete = make_run()
-    worker.once(lambda r: [dict(item, action="archive", markdown="")])
+    worker.once(lambda _: report(dict(item, action="archive", markdown="")))
     reply = cl.post(
-        "/api/runs/" + delete + "/approve", headers=user, json={"accepted": [0]}
+        "/api/runs/" + delete + "/approve", headers=user, json=decision(True)
     )
     assert reply.status_code == 200, reply.text
     assert (
@@ -130,9 +144,11 @@ def test_trace_review_publish_and_isolation(client):
         core.files_at(project, result.json()["head"])["api/compat.md"]
         == item["markdown"]
     )
+    assert "api/index.md" not in cl.get(endpoint + "/knowledge", headers=user).json()["files"]
+    assert "api/compat.md" in core.archived_paths(project, reply.json()["head"])
     env = next(p["id"] for p in projects if p["remote"] == "@environment")
     assign_reviewer(cl, admin, org, env, user)
-    assert cl.post(f"/api/projects/{env}/analyze", headers=user).status_code == 202
+    assert cl.post(f"/api/projects/{env}/analyze", headers=user, json={}).status_code == 202
     account = cl.get("/api/me", headers=user).json()["id"]
     assert (
         cl.put(
@@ -143,42 +159,27 @@ def test_trace_review_publish_and_isolation(client):
     assert cl.get("/api/me", headers=user).status_code == 401
 
 
-def test_draft_chat_and_baseline_conflict(client):
+def test_chat_uses_the_same_approval_and_checks_baseline(client):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
     org, user = tenant(cl, admin, "chat")
     project = cl.get("/api/projects", headers=user).json()[0]["id"]
     path = f"/api/projects/{project}"
     assign_reviewer(cl, admin, org, project, user)
-    draft = {"path": "network/vpn.md", "baseline": "", "markdown": "# draft"}
-    run = cl.post(
-        path + "/chat", headers=user, json=dict(draft, message="rename")
-    ).json()["id"]
-    assert (
-        cl.post(
-            path + "/chat", headers=user, json=dict(draft, message="retry")
-        ).status_code
-        == 409
-    )
-    assert worker.once(lambda r: {"message": "renamed", "markdown": "# VPN"})
+    draft = {"path": "index.md", "baseline": "", "message": "Add the VPN rule"}
+    run = cl.post(path + "/chat", headers=user, json=draft).json()["id"]
+    assert cl.post(path + "/chat", headers=user, json=draft).status_code == 409
+    item = dict(path="network/vpn.md", action="add", title="VPN", reason="Requested rule",
+                markdown="# VPN", quote="Add the VPN rule", evidence_seq=None)
+    assert worker.once(lambda _: report(item, message="Report ready"))
     assert not cl.get(path + "/knowledge", headers=user).json()["files"]
-    assert (
-        cl.get(path + "/chat", headers=user).json()[0]["reply"]["markdown"] == "# VPN"
-    )
+    turn = cl.get(path + "/chat", headers=user).json()[0]
+    assert turn["reply"]["message"] == "Report ready" and turn["has_report"]
     assert "event: end" in cl.get("/api/runs/" + run + "/stream", headers=user).text
-    assert (
-        cl.put(
-            path + "/file", headers=user, json=dict(draft, markdown="# VPN")
-        ).status_code
-        == 200
-    )
-    assert cl.put(path + "/file", headers=user, json=draft).status_code == 409
-    assert (
-        cl.put(
-            path + "/file", headers=user, json=dict(draft, path="../outside.md")
-        ).status_code
-        == 422
-    )
+    assert cl.post("/api/runs/" + run + "/approve", headers=user, json=decision(True)).status_code == 200
+    assert cl.get(path + "/knowledge", headers=user).json()["files"]["network/vpn.md"] == "# VPN"
+    assert cl.post(path + "/chat", headers=user, json=draft).status_code == 409
+    assert cl.post(path + "/chat", headers=user, json=dict(draft, path="../outside.md")).status_code == 422
 
 
 def test_git_identities_and_evidence():
@@ -199,7 +200,9 @@ def test_git_identities_and_evidence():
         quote="missing",
     )
     with pytest.raises(ValueError):
-        worker.check([suggestion], [{"seq": 1, "body": {"prompt": "unrelated"}}], {})
+        worker.check([Suggestion.model_validate(suggestion)], SimpleNamespace(
+            documents={}, trace=lambda seq: {"seq": seq, "body": {"prompt": "unrelated"}},
+        ))
 
 
 def test_device_code_and_reviewer_permissions(client):
@@ -235,19 +238,19 @@ def test_device_code_and_reviewer_permissions(client):
         json={"accounts": [reviewer_id]},
         headers=admin,
     ).raise_for_status()
-    doc = {"baseline": "", "path": "network/test.md", "markdown": "# test"}
+    doc = {"baseline": "", "path": "index.md", "message": "Add a test note"}
     assert (
-        cl.put(f"/api/projects/{project}/file", headers=user, json=doc).status_code
+        cl.post(f"/api/projects/{project}/chat", headers=user, json=doc).status_code
         == 403
     )
     assert (
-        cl.put(f"/api/projects/{project}/file", headers=reviewer, json=doc).status_code
-        == 200
+        cl.post(f"/api/projects/{project}/chat", headers=reviewer, json=doc).status_code
+        == 202
     )
 
     cl.put(f"/api/orgs/{org}/projects/{project}/reviewers", headers=admin, json={"accounts": []}).raise_for_status()
     assert not cl.get("/api/projects", headers=reviewer).json()[0]["can_approve"]
-    assert cl.put(f"/api/projects/{project}/file", headers=reviewer, json=doc).status_code == 403
+    assert cl.post(f"/api/projects/{project}/chat", headers=reviewer, json=doc).status_code == 403
 
 
 def test_approve_while_new_evidence_is_being_analyzed(client):
@@ -260,6 +263,7 @@ def test_approve_while_new_evidence_is_being_analyzed(client):
         "session_id": "s",
         "body": {"prompt": "fact"},
         "event_id": "1",
+        "occurred_at": "2026-12-04T13:00:00Z",
     }
     post = lambda path, body: cl.post(path, headers=u, json=body)
     first = post("/api/traces", payload).json()["seq"]
@@ -271,10 +275,10 @@ def test_approve_while_new_evidence_is_being_analyzed(client):
     assign_reviewer(cl, admin, org, project, u)
     path = f"/api/projects/{project}/analyze"
     r = post(path, {}).json()["id"]
-    worker.once(lambda _: [])
+    worker.once(lambda _: report())
     last = post("/api/traces", dict(payload, event_id="2")).json()["seq"]
     stale = post(path, {}).json()["id"]
-    post("/api/runs/" + r + "/approve", {"accepted": []}).raise_for_status()
+    post("/api/runs/" + r + "/approve", decision()).raise_for_status()
     assert cl.get("/api/runs/" + stale, headers=u).json()["status"] == "superseded"
     with core.connect() as c:
         run = c.execute(

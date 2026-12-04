@@ -4,7 +4,7 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 import psycopg
@@ -82,6 +82,72 @@ def files_at(project, head):
     }
 
 
+def file_at(project, revision, path):
+    try:
+        return git(project, "show", f"{revision}:{path}").decode()
+    except subprocess.CalledProcessError:
+        return None
+
+
+def revision_in_history(project, revision, head):
+    if not head or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        return False
+    try:
+        git(project, "merge-base", "--is-ancestor", revision, head)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def archived_paths(project, head):
+    if not head:
+        return []
+    paths = git(project, "log", "--diff-filter=D", "--format=", "--name-only", "-z", head)
+    return sorted({path.strip("\n") for path in paths.decode().split("\0") if valid_path(path.strip("\n"))})
+
+
+def file_revisions(project, head, path):
+    if not head:
+        return []
+    return git(project, "log", "--format=%H", head, "--", path).decode().splitlines()
+
+
+INDEX_MARKER = "<!-- devcontext:files -->"
+
+
+def update_indexes(remote, docs, changes):
+    published = {path: text for path, text in (docs | changes).items() if text is not None}
+    directories = {PurePosixPath(".")}
+    for path, text in published.items():
+        file = PurePosixPath(path)
+        if file.name == "index.md" and INDEX_MARKER in text:
+            if text.split(INDEX_MARKER, 1)[0].strip() == "# " + (file.parent.name or remote):
+                continue
+        directories.update(file.parents)
+
+    entries = {directory: set() for directory in directories}
+    for directory in directories - {PurePosixPath(".")}:
+        entries[directory.parent].add((directory.name, directory.name + "/index.md"))
+    for path in published:
+        file = PurePosixPath(path)
+        if file.name != "index.md":
+            entries[file.parent].add((file.name, file.name))
+
+    indexes = dict(changes)
+    for directory, links in entries.items():
+        path = str(directory / "index.md")
+        intro = published.get(path, "# " + (directory.name or remote)).split(INDEX_MARKER, 1)[0].rstrip()
+        listing = "\n".join(f"- [{label}]({quote(target)})" for label, target in sorted(links))
+        text = f"{intro}\n\n{INDEX_MARKER}\n{listing}\n"
+        if docs.get(path) != text:
+            indexes[path] = text
+    for path in published:
+        file = PurePosixPath(path)
+        if file.name == "index.md" and file.parent not in directories:
+            indexes[path] = None
+    return indexes
+
+
 def publish(project, head, changes, message):
     directory = git_dir(project)
     if not directory.exists():
@@ -142,6 +208,25 @@ def publish(project, head, changes, message):
         )
         git(project, "update-ref", f"refs/devcontext/revisions/{commit}", commit)
         return commit
+
+
+def migrate_published_knowledge(db):
+    for project in db.execute("SELECT id,remote,head FROM projects WHERE head<>'' FOR UPDATE").fetchall():
+        head = project["head"]
+        for entry in git(project["id"], "log", "--format=%H%x09%ct%x09%s", head).decode().splitlines():
+            revision, timestamp, subject = entry.split("\t", 2)
+            run = re.fullmatch(r"Approve ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", subject)
+            if run:
+                db.execute(
+                    """UPDATE runs SET published_head=%s,approved_at=to_timestamp(%s)
+                       WHERE id=%s AND project=%s AND status='approved' AND published_head IS NULL""",
+                    (revision, int(timestamp), UUID(run[1]), project["id"]),
+                )
+        docs = files_at(project["id"], head)
+        changes = update_indexes(project["remote"], docs, {})
+        if changes:
+            revision = publish(project["id"], head, changes, "Generate directory indexes")
+            db.execute("UPDATE projects SET head=%s,generation=generation+1 WHERE id=%s", (revision, project["id"]))
 
 
 def token_hash(token):

@@ -1,4 +1,4 @@
-import { $, button, esc } from "./ui.js";
+import { $, esc } from "./ui.js";
 
 export function libraryLabel(remote, pending = 0) {
   const parts = projectName(remote).split("/");
@@ -17,15 +17,26 @@ export function detailHeading(name, href, label, context = "") {
   back.hidden = false;
 }
 
-export function markdown(text, documents, base) {
+function documentTarget(href, path) {
+  const origin = "https://knowledge.invalid";
+  try {
+    const url = new URL(href, origin + "/" + path.split("/").map(encodeURIComponent).join("/"));
+    return url.origin === origin ? decodeURIComponent(url.pathname.slice(1)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function markdown(text, documents, base, path) {
   const out = document.createDocumentFragment();
   for (const line of text.split("\n")) {
     if (line === "<!-- devcontext:files -->") continue;
     const entry = line.match(/^- \[(.+)\]\((.+)\)$/);
-    if (entry && Object.hasOwn(documents, entry[2])) {
+    const target = entry ? documentTarget(entry[2], path) : null;
+    if (target && Object.hasOwn(documents, target)) {
       const row = document.createElement("p");
       const anchor = document.createElement("a");
-      anchor.href = base + "/" + encodeURIComponent(entry[2]);
+      anchor.href = base + "/" + encodeURIComponent(target);
       anchor.textContent = entry[1];
       row.append(anchor);
       out.append(row);
@@ -70,13 +81,11 @@ function tree(paths, selected, base, prefix = "") {
       .join("")
   );
 }
-export function libraryReader(paths, path, base, { editable = false, customer = false } = {}) {
-  const actions = editable ? button("编辑", "edit") + button("保存", "save", true) : "";
+export function libraryReader(paths, path, base, { customer = false } = {}) {
   return `<section class="library-reader">
-    <nav class="tree" aria-label="文件目录"><div class="reader-tools"><h2>文件目录</h2>${editable ? '<button class="btn new-file" data-act="newFile" aria-label="新建文件" title="新建文件">＋</button>' : ""}</div>
+    <nav class="tree" aria-label="文件目录"><div class="reader-tools"><h2>文件目录</h2></div>
       ${tree(paths, path, base)}</nav>
-    <div class="reader-page"><header><span>${esc(path)}</span><span class="file-tools"><small id="file-state">${editable ? "" : "只读"}</small>${actions}</span></header>
+    <div class="reader-page"><header><span>${esc(path)}</span><small>已发布</small></header>
       <article id="${customer ? "preview" : "published-file"}" class="document"></article>
-      ${editable ? '<textarea id="draft" aria-label="Markdown 编辑器" hidden></textarea>' : ""}
     </div></section>`;
 }

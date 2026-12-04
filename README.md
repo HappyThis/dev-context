@@ -1,6 +1,6 @@
 # DevContext
 
-DevContext 从 Codex 开发会话提取值得复用的项目知识。一个 Codex 项目可以挂载多个 Git 仓库，每个事件在所属组织内存一份，并关联该事件发生时挂载的仓库。后台 Codex 根据分析 Skill 核对证据，客户审批后的 Markdown 通过 Git 发布，后续会话可用 MCP 检索。
+DevContext 从开发会话提取值得复用的项目知识。一个 Codex 项目可以挂载多个 Git 仓库，每个事件在所属组织内存一份，并关联该事件发生时挂载的仓库。服务端 Agent 根据分析 Skill 核对证据，用户审批后的 Markdown 通过 Git 发布，后续会话可用 MCP 检索。
 
 ## Docker Compose 部署后端
 
@@ -8,14 +8,16 @@ DevContext 从 Codex 开发会话提取值得复用的项目知识。一个 Code
 
 ```sh
 cp .env.example .env
-# 编辑 .env，填写数据库密码、初始管理员密码和 Codex API 密钥。
+# 编辑 .env，填写数据库密码、初始管理员密码和 OpenAI API 密钥。
 docker compose up -d --build --wait
 docker compose ps
 ```
 
-Compose 启动 PostgreSQL、FastAPI 和 Worker，并构建按任务启动的 Codex 镜像。`runner-image` 服务完成后会正常退出。服务器的宿主机只需要 Docker 和 Compose，Python、Git 和 Codex CLI 都在各自使用的镜像中。Worker 通过宿主的 Docker socket 启动临时容器，每个临时容器只挂载当前任务的只读输入和独立输出目录。
+Compose 启动 PostgreSQL、FastAPI 和 Worker。Worker 用 Python Agents SDK 直接调用 Responses API，知识正文由后端 Git 管理。Gateway 和本地 Codex 插件继续负责轨迹采集以及 MCP 查询。
 
-分析和知识对话默认使用 GPT-6.2 Sol（`gpt-6.2-sol`），推理强度为 `high`。可在 `.env` 中用 `CODEX_MODEL` 和 `CODEX_REASONING_EFFORT` 覆盖这两个设置。
+分析和知识对话使用同一个 Agent，默认模型为 `gpt-6.2-sol`，推理强度为 `high`，上下文压缩触发阈值为 240,000 tokens。可通过 `.env` 的 `DEVCONTEXT_AGENT_MODEL`、`DEVCONTEXT_AGENT_REASONING` 和 `DEVCONTEXT_AGENT_COMPACT_THRESHOLD` 设置。每次运行最多 40 轮、5 分钟。
+
+升级时同时部署新版后端和 Gateway。后端启动时执行一次性迁移，保留既有 Git 版本、历史建议和审批结果。已有知识库通过一次 Git 提交生成目录索引，保留原有正文和人工简介。旧 Runner 尚未完成或审批的任务保留在历史中，需要由新 Agent 重新分析。历史轨迹没有可靠发生时间的记录仍可按序号查询。Gateway 升级时用原有本地采集时间补齐未上传的队列。新事件要求提交 `occurred_at`。
 
 管理端和客户工作台仍通过 `127.0.0.1:17865` 访问，首次初始化的管理账号为 `admin@localhost`。仅查看页面时可以使用 SSH 端口转发。给员工接入时，通过 HTTPS 反向代理指向 `127.0.0.1:17865`，设置 `DEVCONTEXT_HTTPS=1`，并将开发电脑上 Gateway 的 `DEVCONTEXT_API` 指向该 HTTPS 地址。
 
@@ -72,15 +74,15 @@ uv run --frozen --group e2e python -m pytest -q tests/e2e
    ```
    Windows 指定同目录的 `devcontext-gateway.exe`。使用独立的 `CODEX_HOME` 和 `DEVCONTEXT_DATA` 可以在测试配置内演练安装。如果服务使用自定义数据目录，安装时传入同一目录的 `--gateway-home`。安装后在 Codex 确认 Hooks 信任，开启新的本地项目会话。采集从新事件开始；有项目映射时关联映射中的 Git 仓库，未映射时使用 Hook 工作目录的 Git 远程地址。
 4. 在挂载 Git 仓库的 Codex 项目中提出真实背景约束。Gateway 读取 Codex 本地项目索引中的会话归属与全部挂载目录，通过 Git 取得远端地址，去除凭据后生成快照。当前适配器依赖桌面版使用的 `threads.project_id` 和 `project_roots` 表。未知会话或缺少 Git 远程地址时不会根据目录名推断归属。
-5. 客户工作台选择项目并点击「立即分析」。查看事件进度和建议，勾选并提交。未勾选项计为反对。已发布文件能在项目知识页查看，也能通过插件的 `search_knowledge` 工具检索。
-6. 在项目知识页选择文件并发起对话，Worker 用同一份 Skill 和该用户在此项目的对话历史生成回复和可选的完整 Markdown 草稿。保存时校验基线，写入新的 Git 版本。
+5. 客户工作台选择「立即分析」，或按事件实际发生时间指定范围。查看分析进度、建议和所选版本的预览，再一次提交所有条目的审批决定。一次审批将获批文件和各级索引提交为一个 Git 版本。已发布知识可以通过插件的 `search_knowledge` 工具在线检索。
+6. 在项目知识页选中文档发起对话。Agent 可以回答问题、回查旧版本和历史报告，也可以分析轨迹并提出修改。对话产生的报告使用相同审批入口。
 
 ## 运行和数据边界
 
 - **采集。** Rust Gateway 在本机 SQLite 事务中记录挂载快照和待发送事件，上传成功后清除队列项。事件 ID 和服务端唯一约束共同处理重试。队列按后端与组织隔离。当前适配器支持有远程 URL 的 HTTP(S)、SSH 和 Git 仓库。
-- **隔离分析。** Worker 每次启动新的临时 Codex 会话和工作目录，分析与用户对话分别保存。Skill 提供准入标准，Agent 自行决定检索历史的顺序。输入包括本组织的增量范围、历史轨迹、有效知识、归档版本、分析事件和历史决定。数据库保存每次运行用的 Skill 指纹、知识基线和覆盖范围。SSE 可以重放已保存的进度。
-- **模型运行方式。** Worker 为每个任务启动单独容器，容器仅挂载该组织的只读任务快照和本次结果目录。专用 MCP 工具可分页查询证据。分析镜像由 Compose 构建，Worker 从 `.env` 获取 `CODEX_API_KEY`。
-- **知识发布。** 知识正文保存在每个项目独立的 bare Git 仓库中，数据库中的提交指针决定生效版本。报告提交按项目加锁。旧基线、旧报告和重复提交分别处理；报告生成期间发生审批时，新分析从实际审过的轨迹截止点继续。空选也保存反对记录。手工发布同样检查基线与审批人权限。
+- **隔离分析。** 同一 Agent 配置可创建多个任务实例，每次固定目标知识库、Git 基线和事件上界。仓库实例只读本仓库的轨迹与知识。组织共享知识使用明确的组织范围。工具支持按事件编号前后跳转、按发生时间筛选、按 Git 版本回读和查看旧报告。
+- **运行和审计。** Worker 从 `.env` 获取 `OPENAI_API_KEY`。数据库记录加载的 Skill、工具访问的引用、压缩、用量和审批结果。工作台通过 SSE 读取这些事件。SDK 的外部追踪关闭，工具结果按需传入模型上下文。
+- **知识发布。** 知识正文保存在各知识库独立的 bare Git 仓库中。审批提交按项目加锁并校验基线，重复提交返回原结果。根和各级目录的 `index.md` 随获批项更新。日期回顾和对话审批不推进日常增量游标。归档正文可以按 Git 版本读取。
 - **配置。** 自动分析周期默认 86400 秒，`DEVCONTEXT_ANALYSIS_INTERVAL=0` 关闭定时调度。开发默认容量为每个知识库 65536 字节，`DEVCONTEXT_KNOWLEDGE_BYTES` 可调整。管理员按知识库设置成员的无访问、只读知识、审阅变更或审批发布权限。同组织成员默认只能阅读和检索已发布知识，审阅权限开放分析、项目对话与建议依据，审批发布权限另可提交决定及保存文件。正式 HTTPS 部署需设置 `DEVCONTEXT_HTTPS=1` 并配置独立密钥、存储和备份。
 - **共享环境知识。** 新建组织时创建 `@environment`。其分析可以阅读组织所有项目的证据；项目知识则从挂载关联取增量范围。SessionStart 会尝试载入环境索引和仓库知识描述，已发布文件按需检索。
 
@@ -100,7 +102,7 @@ python3 scripts/build_desktop.py --debug
 apps/gateway/           Rust 常驻进程、Hook、MCP 和本机页面
 apps/desktop/           Tauri 桌面应用与更新控制
 integrations/codex/     可安装的 Codex 插件
-analysis/skills/        两类 Agent 共用的分析 Skill
+analysis/skills/        同一个 Agent 按任务加载的三份 Skill
 server/                 API、PostgreSQL 数据模型、Git 发布、Worker
 server/web/app.js       Web 登录态、导航和路由入口
 server/web/admin/       管理端组织、客户账号、知识库权限

@@ -11,12 +11,15 @@ def schedule():
         return
     with connect() as c:
         projects = c.execute(
-            "SELECT * FROM projects ORDER BY id FOR UPDATE SKIP LOCKED"
+            """SELECT p.* FROM projects p WHERE NOT EXISTS (
+                 SELECT 1 FROM runs r WHERE r.id=p.current_run AND r.status='ready'
+               ) ORDER BY p.id FOR UPDATE SKIP LOCKED"""
         ).fetchall()
         for project in projects:
             id = project["id"]
             previous = c.execute(
-                "SELECT status,end_seq,created>now()-(%s * interval '1 second') AS recent FROM runs WHERE project=%s AND kind='analysis' ORDER BY created DESC LIMIT 1",
+                """SELECT status,end_seq,created>now()-(%s * interval '1 second') AS recent FROM runs
+                   WHERE project=%s AND kind='analysis' AND occurred_from IS NULL ORDER BY created DESC LIMIT 1""",
                 (interval, id),
             ).fetchone()
             if previous and (

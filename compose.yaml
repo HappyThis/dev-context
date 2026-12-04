@@ -53,13 +53,6 @@ services:
       timeout: 3s
       retries: 20
 
-  runner-image:
-    image: ${COMPOSE_PROJECT_NAME}-codex:local
-    build:
-      context: ./server
-      dockerfile: Codex.Dockerfile
-    entrypoint: ["/bin/true"]
-
   worker:
     build:
       context: .
@@ -70,27 +63,16 @@ services:
     stop_grace_period: 25s
     environment:
       <<: *backend-environment
-      CODEX_API_KEY: ${CODEX_API_KEY:-}
-      CODEX_MODEL: ${CODEX_MODEL:-}
-      CODEX_REASONING_EFFORT: ${CODEX_REASONING_EFFORT:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DEVCONTEXT_AGENT_MODEL: ${DEVCONTEXT_AGENT_MODEL:-gpt-6.2-sol}
+      DEVCONTEXT_AGENT_REASONING: ${DEVCONTEXT_AGENT_REASONING:-high}
+      DEVCONTEXT_AGENT_COMPACT_THRESHOLD: ${DEVCONTEXT_AGENT_COMPACT_THRESHOLD:-240000}
       DEVCONTEXT_ANALYSIS_INTERVAL: ${DEVCONTEXT_ANALYSIS_INTERVAL:-86400}
-      DEVCONTEXT_RUNNER_IMAGE: ${COMPOSE_PROJECT_NAME}-codex:local
-      DEVCONTEXT_JOB_VOLUME: ${COMPOSE_PROJECT_NAME}_analysis_jobs
     volumes:
       - *knowledge-files
-      - analysis_jobs:/var/lib/devcontext-jobs
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
-        bind:
-          create_host_path: false
     depends_on:
       api:
         condition: service_healthy
-      runner-image:
-        condition: service_completed_successfully
 
 volumes:
   pgdata:
-  analysis_jobs:
-    name: ${COMPOSE_PROJECT_NAME}_analysis_jobs

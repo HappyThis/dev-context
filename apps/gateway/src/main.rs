@@ -5,7 +5,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,7 +13,7 @@ use std::{
     io::{self, BufRead, Read},
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 use uuid::Uuid;
@@ -68,6 +68,31 @@ fn home() -> Result<PathBuf> {
         .map(PathBuf::from)
         .ok_or("missing user home".into())
 }
+fn migrate_queue(db: &mut Connection) -> Result<()> {
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? != 0 {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == 0 {
+        tx.execute(
+            "UPDATE queue AS q SET payload=json_set(q.payload,'$.occurred_at',a.captured)
+             FROM activity AS a WHERE (a.backend,a.org,a.event_key)=(q.backend,q.org,q.event_key)
+             AND json_type(q.payload,'$.occurred_at') IS NULL",
+            [],
+        )?;
+        let unknown: u32 = tx.query_row(
+            "SELECT count(*) FROM queue WHERE json_type(payload,'$.occurred_at') IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if unknown != 0 {
+            return Err("queued events are missing their local capture timestamp".into());
+        }
+        tx.pragma_update(None, "user_version", 1)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 fn app() -> Result<App> {
     let dir = env::var_os("DEVCONTEXT_GATEWAY_HOME")
         .map(PathBuf::from)
@@ -78,13 +103,14 @@ fn app() -> Result<App> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
-    let c = Connection::open(dir.join("gateway.sqlite"))?;
+    let mut c = Connection::open(dir.join("gateway.sqlite"))?;
     c.busy_timeout(Duration::from_secs(3))?;
     c.execute_batch("PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identity(backend TEXT PRIMARY KEY,email TEXT NOT NULL,org TEXT NOT NULL,token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS activity(backend TEXT NOT NULL,org TEXT NOT NULL,event_key TEXT NOT NULL,session TEXT NOT NULL,kind TEXT NOT NULL,roots TEXT NOT NULL,bytes INTEGER NOT NULL,captured INTEGER NOT NULL DEFAULT(unixepoch()),delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(backend,org,event_key));
       CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY,backend TEXT NOT NULL,org TEXT NOT NULL,event_key TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(backend,org,event_key));")?;
+    migrate_queue(&mut c)?;
     c.execute(
         "INSERT OR IGNORE INTO settings VALUES('ipc',?1)",
         [Uuid::new_v4().to_string()],
@@ -350,6 +376,10 @@ async fn status(State(a): State<App>, h: HeaderMap) -> Response {
 }
 async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
     ipc(&a, &h)?;
+    let occurred_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(internal)?
+        .as_secs();
     let (_, org, _) = a
         .identity()
         .map_err(internal)?
@@ -387,11 +417,11 @@ async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) ->
         Sha256::digest(json!([session, kind, facts]).to_string().as_bytes())
     );
     let payload =
-        json!({"session_id":session,"event_id":key,"kind":kind,"remotes":remotes,"body":facts});
+        json!({"session_id":session,"event_id":key,"kind":kind,"remotes":remotes,"body":facts,"occurred_at":occurred_at});
     let mut db = a.db().map_err(internal)?;
     let tx = db.transaction().map_err(internal)?;
     let serialized = payload.to_string();
-    let fresh=tx.execute("INSERT OR IGNORE INTO activity(backend,org,event_key,session,kind,roots,bytes) VALUES(?,?,?,?,?,?,?)",params![a.backend,org,key,session,kind,payload["remotes"].to_string(),serialized.len()]).map_err(internal)?;
+    let fresh=tx.execute("INSERT OR IGNORE INTO activity(backend,org,event_key,session,kind,roots,bytes,captured) VALUES(?,?,?,?,?,?,?,?)",params![a.backend,org,key,session,kind,payload["remotes"].to_string(),serialized.len(),occurred_at]).map_err(internal)?;
     if fresh > 0 {
         tx.execute(
             "INSERT OR IGNORE INTO queue(backend,org,event_key,payload) VALUES(?1,?2,?3,?4)",
@@ -674,6 +704,25 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_legacy_event_keeps_its_capture_time() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE activity(backend TEXT,org TEXT,event_key TEXT,captured INTEGER);
+             CREATE TABLE queue(backend TEXT,org TEXT,event_key TEXT,payload TEXT);
+             INSERT INTO activity VALUES('server','org','event',1700000000);
+             INSERT INTO queue VALUES('server','org','event','{}');",
+        )
+        .unwrap();
+        migrate_queue(&mut db).unwrap();
+        db.execute("UPDATE activity SET captured=1", []).unwrap();
+        migrate_queue(&mut db).unwrap();
+        let occurred_at: u64 = db
+            .query_row("SELECT json_extract(payload,'$.occurred_at') FROM queue", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(occurred_at, 1700000000);
+    }
 
     #[test]
     fn extracts_remote_without_password() {
