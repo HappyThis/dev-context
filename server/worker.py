@@ -229,11 +229,12 @@ def run_agent(run):
             output_directory.mkdir()
             result_path = output_directory / "result.json"
             args[args.index("result.json")] = "/output/result.json"
-            args[-1] = (
+            args[-1:] = [
+                "--",
                 SKILL.read_text()
                 + "\nUse read_evidence to inspect task.json and other named sources. "
-                + prompt
-            )
+                + prompt,
+            ]
             model = os.getenv("CODEX_MODEL") or "gpt-6.2-sol"
             reasoning_effort = os.getenv("CODEX_REASONING_EFFORT") or "high"
             args[1:1] = [
