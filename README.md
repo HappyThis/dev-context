@@ -15,6 +15,8 @@ docker compose ps
 
 Compose 启动 PostgreSQL、FastAPI 和 Worker，并构建按任务启动的 Codex 镜像。`runner-image` 服务完成后会正常退出。服务器的宿主机只需要 Docker 和 Compose，Python、Git 和 Codex CLI 都在各自使用的镜像中。Worker 通过宿主的 Docker socket 启动临时容器，每个临时容器只挂载当前任务的只读输入和独立输出目录。
 
+分析和知识对话默认使用 GPT-6.2 Sol（`gpt-6.2-sol`），推理强度为 `high`。可在 `.env` 中用 `CODEX_MODEL` 和 `CODEX_REASONING_EFFORT` 覆盖这两个设置。
+
 管理端和客户工作台仍通过 `127.0.0.1:17865` 访问，首次初始化的管理账号为 `admin@localhost`。仅查看页面时可以使用 SSH 端口转发。给员工接入时，通过 HTTPS 反向代理指向 `127.0.0.1:17865`，设置 `DEVCONTEXT_HTTPS=1`，并将开发电脑上 Gateway 的 `DEVCONTEXT_API` 指向该 HTTPS 地址。
 
 数据库保存在 `devcontext_pgdata` 卷，已发布知识保存在 `DEVCONTEXT_DATA` 下的 `repos/`，默认 `~/.local/share/devcontext-dev/repos/`。两处数据应一起备份。从旧版宿主机部署迁移时，先停掉原 API 和 Worker，继续使用原有的 `DEVCONTEXT_DATA` 和数据库密码。已有账号的密码保持原值。`docker compose down` 停止服务并保留数据库和知识文件。

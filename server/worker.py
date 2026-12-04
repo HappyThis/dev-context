@@ -234,7 +234,13 @@ def run_agent(run):
                 + "\nUse read_evidence to inspect task.json and other named sources. "
                 + prompt
             )
+            model = os.getenv("CODEX_MODEL") or "gpt-6.2-sol"
+            reasoning_effort = os.getenv("CODEX_REASONING_EFFORT") or "high"
             args[1:1] = [
+                "--model",
+                model,
+                "-c",
+                f"model_reasoning_effort={json.dumps(reasoning_effort)}",
                 "--disable",
                 "shell_tool",
                 "--disable",
