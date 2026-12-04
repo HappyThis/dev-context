@@ -37,6 +37,25 @@ def assign_reviewer(cl, admin, org, project, user):
     ).raise_for_status()
 
 
+def test_trace_ingest_preserves_text_around_nuls(client):
+    admin = auth(client, "admin@localhost", "integration-password")
+    _, user = tenant(client, admin, "trace-nul")
+    event = {
+        "remotes": ["https://example.test/trace-nul.git"],
+        "kind": "SessionEnd",
+        "session_id": "nul-test",
+        "event_id": "one",
+        "occurred_at": "2026-12-04T12:00:00Z",
+        "body": {"output": ["前\0后", {"key\0": r"\u0000", "key␀": "existing"}]},
+    }
+    first = client.post("/api/traces", headers=user, json=event)
+    first.raise_for_status()
+    assert client.post("/api/traces", headers=user, json=event).json() == {"duplicate": True}
+    with core.connect() as db:
+        row = db.execute("SELECT body FROM events WHERE seq=%s", (first.json()["seq"],)).fetchone()
+    assert row["body"] == {"output": ["前␀后", {"key␀␀": r"\u0000", "key␀": "existing"}]}
+
+
 def test_trace_review_publish_and_isolation(client):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")

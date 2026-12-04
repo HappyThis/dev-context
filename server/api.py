@@ -302,19 +302,38 @@ class Event(BaseModel):
     body: dict
 
 
+def trace_json(value):
+    """Render NULs in trace text before storing it in PostgreSQL JSONB."""
+    if isinstance(value, str):
+        return value.replace("\0", "␀")
+    if isinstance(value, list):
+        return [trace_json(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            field = key.replace("\0", "␀")
+            if field != key:
+                while field in value or field in result:
+                    field += "␀"
+            result[field] = trace_json(item)
+        return result
+    return value
+
+
 @api.post("/api/traces")
 def ingest(e: Event, u=Depends(customer)):
     try:
         roots = sorted(set(normalize_remote(x) for x in e.remotes))
     except ValueError as ex:
         raise HTTPException(422, str(ex))
+    body = trace_json(e.body)
     with connect() as c:
         # Serialize allocation of coverage sequence numbers through commit within an org.
         c.execute("SELECT id FROM orgs WHERE id=%s FOR UPDATE", (u["org"],))
         record = c.execute(
             """INSERT INTO events(org,session_id,event_id,kind,body,roots,occurred_at) VALUES(%s,%s,%s,%s,%s,%s,%s)
           ON CONFLICT(org,session_id,event_id) DO NOTHING RETURNING seq""",
-            (u["org"], e.session_id, e.event_id, e.kind, Jsonb(e.body), Jsonb(roots), e.occurred_at),
+            (u["org"], e.session_id, e.event_id, e.kind, Jsonb(body), Jsonb(roots), e.occurred_at),
         ).fetchone()
         if not record:
             return {"duplicate": True}
