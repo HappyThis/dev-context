@@ -22,7 +22,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: cargo build --locked --manifest-path apps/gateway/Cargo.toml
       - run: cargo test --locked --manifest-path apps/gateway/Cargo.toml
-      - run: uv run --frozen pytest -q
+      - run: uv run --frozen --group e2e playwright install --with-deps --only-shell chromium
+      - run: uv run --frozen --group e2e python -m pytest -q
   desktop:
     strategy:
       matrix:

@@ -25,6 +25,16 @@ python3 dev.py test
 
 Ctrl+C 停止应用进程，`python3 dev.py db-stop` 停止开发数据库。三个静态设计原型归档在 `prototypes/`。从仓库根目录启动静态服务后访问 `/prototypes/`，也可直接打开 `prototypes/index.html`。原型数据保存在浏览器里。
 
+如需运行浏览器回归，在开发数据库启动后执行：
+
+```sh
+uv sync --frozen --group e2e
+uv run --frozen --group e2e playwright install --only-shell chromium
+uv run --frozen --group e2e python -m server.local .venv/bin/python -m pytest -q tests/e2e
+```
+
+Windows 将上述命令中的 `.venv/bin/python` 换为 `.venv/Scripts/python.exe`。测试使用独立的 PostgreSQL schema、临时知识库和随机监听端口。
+
 ## 接入与验收
 
 1. 在管理端创建组织、添加客户，可随机初始化密码。用客户账号登录客户工作台。
@@ -71,4 +81,5 @@ server/web/customer/    客户项目、审批、知识编辑与 Agent 对话
 server/web/shared/      共用登录、API 请求、阅读器与基础样式
 prototypes/             归档的管理端、客户端和 Gateway 静态原型
 tests/                  权限、队列、幂等、版本竞争和发布回归测试
+tests/e2e/              用 Chromium 验证权限、跨页选人、审批发布和知识检索
 ```
