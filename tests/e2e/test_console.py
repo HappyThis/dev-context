@@ -157,5 +157,36 @@ def test_select_reviewers_approve_and_retrieve(console_url, client):
             pw.expect(admin.get_by_role("heading", name="登录平台管理后台")).to_be_visible()
             customer.reload()
             pw.expect(customer.get_by_role("heading", name="对账字段")).to_be_visible()
+
+            back = customer.get_by_role("link", name="返回变更审批列表")
+            tabs = customer.get_by_role("navigation", name="项目视图")
+            title = customer.locator("#title")
+            pw.expect(back).to_be_visible()
+            left = title.bounding_box()["x"]
+            customer.evaluate("""() => {
+                const back = document.querySelector("#detail-back");
+                window.backWasHidden = false;
+                new MutationObserver(records => {
+                    if (back.hidden || records.some(record => record.oldValue !== null)) {
+                        window.backWasHidden = true;
+                    }
+                }).observe(back, {attributeFilter: ["hidden"], attributeOldValue: true});
+            }""")
+
+            def delay_projects(route):
+                time.sleep(0.4)
+                route.continue_()
+
+            customer.route("**/api/projects", delay_projects)
+            for name in ("变更审批", "项目知识", "变更审批", "项目知识"):
+                tab = tabs.get_by_role("link", name=name, exact=True)
+                tab.click()
+                pw.expect(tab).to_have_attribute("aria-current", "page")
+                pw.expect(back).to_be_visible()
+                assert title.bounding_box()["x"] == left
+            assert not customer.evaluate("window.backWasHidden")
+            back.click()
+            pw.expect(title).to_have_text("变更审批")
+            pw.expect(back).to_be_hidden()
         finally:
             browser.close()

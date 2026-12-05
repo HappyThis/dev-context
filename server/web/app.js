@@ -3,6 +3,7 @@ import { loginView } from "./shared/login.js";
 
 const admin = consoleScope === "admin";
 const screen = admin ? await import("./admin/organizations.js") : await import("./customer/projects.js");
+let headingProject;
 
 async function render() {
   const view = ++session.view;
@@ -15,11 +16,17 @@ async function render() {
       history.replaceState(null, "", "#setup");
     }
   }
+  const parts = location.hash.slice(1).split("/");
+  const area = parts[0];
+  const projectId = me && !admin && area === "project" ? parts[1] : null;
   $("product").textContent = admin ? "平台管理后台" : "客户工作台";
   $("identity").textContent = me?.email || "";
   $("nav").replaceChildren();
-  $("detail-back").hidden = true;
-  $("heading-context").textContent = "";
+  if (!projectId || projectId !== headingProject) {
+    $("detail-back").hidden = true;
+    $("heading-context").textContent = "";
+  }
+  headingProject = projectId;
   document.body.dataset.sessionView = me ? "workspace" : "login";
   document.title = $("product").textContent + " · DevContext";
   if (!me) {
@@ -30,8 +37,6 @@ async function render() {
   }
   try {
     $("main").inert = true;
-    const parts = location.hash.slice(1).split("/"),
-      area = parts[0];
     const selected = admin ? "orgs" : area === "project" || !area ? "projects" : area;
     const icons = {
       projects: '<path d="M5 4h14v16H5zM8 8h8m-8 4h8m-8 4h4"/>',
