@@ -9,3 +9,4 @@ node_modules/
 .DS_Store
 apps/desktop/binaries/
 apps/desktop/gen/
+dist/

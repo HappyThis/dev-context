@@ -22,7 +22,14 @@ host = next(
 )
 gateway = root / "apps/gateway"
 desktop = root / "apps/desktop"
+frontend = root / "frontend"
 profile = "debug" if args.debug else "release"
+npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+if not npm:
+    parser.error("Install Node.js and npm to build the Gateway frontend")
+if not (frontend / "node_modules").exists():
+    subprocess.run([npm, "ci"], cwd=frontend, check=True)
+subprocess.run([npm, "run", "build:gateway"], cwd=frontend, check=True)
 subprocess.run(
     ["cargo", "build", "--locked"] + ([] if args.debug else ["--release"]),
     cwd=gateway,

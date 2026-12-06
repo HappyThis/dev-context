@@ -6,14 +6,113 @@ use std::{
 };
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    Manager, State,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager, State, Theme,
 };
 use tauri_plugin_updater::UpdaterExt;
+
+#[cfg(windows)]
+fn apply_windows_mica(window: &tauri::WebviewWindow, dark: bool) {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Margins {
+        left: i32,
+        right: i32,
+        top: i32,
+        bottom: i32,
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, margins: *const Margins) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    const GWL_STYLE: i32 = -16;
+    const WS_SYSMENU: isize = 0x0008_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMWCP_ROUND: i32 = 2;
+    const DWMSBT_MAINWINDOW: i32 = 2; // Windows 11 原生 Mica 云母材质
+
+    let _ = window.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
+    if let Ok(hwnd) = window.hwnd() {
+        let raw = hwnd.0 as *mut c_void;
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        let margins = Margins {
+            left: -1,
+            right: -1,
+            top: -1,
+            bottom: -1,
+        };
+        unsafe {
+            // 移除 WS_SYSMENU 防止 DWM 在全窗透明玻璃帧右上角重复绘制系统三按钮导致重影
+            let style = GetWindowLongPtrW(raw, GWL_STYLE);
+            if (style & WS_SYSMENU) != 0 {
+                SetWindowLongPtrW(raw, GWL_STYLE, style & !WS_SYSMENU);
+                SetWindowPos(
+                    raw,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+            // 扩展全窗玻璃帧：0 白边 + 原生柔和投影 + Win11 硬件圆角 + 系统 Mica 云母
+            let _ = DwmExtendFrameIntoClientArea(raw, &margins);
+            let _ = DwmSetWindowAttribute(
+                raw,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &DWMWCP_ROUND as *const _ as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const _ as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &DWMSBT_MAINWINDOW as *const _ as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
 
 struct Service(Mutex<Option<Child>>);
 #[derive(Default)]
 struct AuthorizationPage(Mutex<Option<reqwest::Url>>);
+
 fn gateway_command() -> std::io::Result<Command> {
     let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "devcontext-gateway.exe"
@@ -29,9 +128,11 @@ fn gateway_command() -> std::io::Result<Command> {
     }
     Ok(command)
 }
+
 fn spawn_gateway() -> std::io::Result<Child> {
     gateway_command()?.arg("serve").spawn()
 }
+
 fn endpoint(path: &str) -> String {
     let port = std::env::var("DEVCONTEXT_PORT")
         .ok()
@@ -39,6 +140,7 @@ fn endpoint(path: &str) -> String {
         .unwrap_or(17867);
     format!("http://127.0.0.1:{port}/{path}")
 }
+
 #[tauri::command]
 async fn status() -> Result<Value, String> {
     reqwest::get(endpoint("status"))
@@ -50,6 +152,7 @@ async fn status() -> Result<Value, String> {
         .await
         .map_err(|e| e.to_string())
 }
+
 #[tauri::command]
 async fn pair_device(page: State<'_, AuthorizationPage>) -> Result<Value, String> {
     let mut device: Value = reqwest::Client::new()
@@ -75,6 +178,7 @@ async fn pair_device(page: State<'_, AuthorizationPage>) -> Result<Value, String
     device["opened"] = Value::Bool(open::that(url.as_str()).is_ok());
     Ok(device)
 }
+
 #[tauri::command]
 fn reopen_authorization(page: State<'_, AuthorizationPage>) -> Result<(), String> {
     let url = page
@@ -85,11 +189,12 @@ fn reopen_authorization(page: State<'_, AuthorizationPage>) -> Result<(), String
         .ok_or("请重新申请授权")?;
     open::that(url.as_str()).map_err(|e| e.to_string())
 }
+
 #[tauri::command]
 async fn login(email: String, password: String) -> Result<(), String> {
     reqwest::Client::new()
         .post(endpoint("login"))
-        .json(&serde_json::json!({ "email":email,"password":password}))
+        .json(&serde_json::json!({ "email": email, "password": password }))
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -97,6 +202,61 @@ async fn login(email: String, password: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[tauri::command]
+async fn logout() -> Result<(), String> {
+    reqwest::Client::new()
+        .post(endpoint("logout"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_workspace(url: String) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(&url).map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err("无效的工作台地址".into());
+    }
+    open::that(parsed.as_str()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    apply_windows_mica(&window, dark);
+    #[cfg(not(windows))]
+    {
+        let _ = window.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn minimize_window(window: tauri::Window) -> Result<(), String> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_maximize(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let maximized = window.is_maximized().map_err(|e| e.to_string())?;
+    if maximized {
+        window.unmaximize().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn hide_window(window: tauri::Window) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())
+}
+
 fn updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     let key =
         option_env!("DEVCONTEXT_UPDATE_PUBLIC_KEY").ok_or("此本地构建尚未配置签名更新渠道")?;
@@ -111,6 +271,7 @@ fn updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, Stri
         .build()
         .map_err(|e| e.to_string())
 }
+
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
     Ok(updater(&app)?
@@ -119,6 +280,7 @@ async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())?
         .map(|u| u.version))
 }
+
 #[tauri::command]
 async fn install_update(
     app: tauri::AppHandle,
@@ -159,10 +321,12 @@ async fn install_update(
     drop(child);
     app.restart()
 }
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
             }
@@ -171,15 +335,40 @@ fn main() {
         .setup(|app| {
             app.manage(AuthorizationPage::default());
             app.manage(Service(Mutex::new(Some(spawn_gateway()?))));
-            let show = MenuItem::with_id(app, "show", "打开 Gateway", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出 Gateway", true, None::<&str>)?;
+            #[cfg(windows)]
+            if let Some(w) = app.get_webview_window("main") {
+                apply_windows_mica(&w, false);
+            }
+            let show = MenuItem::with_id(app, "show", "打开 DevContext", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 DevContext", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("DevContext")
                 .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            if w.is_visible().unwrap_or(false) {
+                                let _ = w.hide();
+                            } else {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
                             let _ = w.show();
                             let _ = w.set_focus();
                         }
@@ -201,6 +390,12 @@ fn main() {
             reopen_authorization,
             status,
             login,
+            logout,
+            open_workspace,
+            set_window_theme,
+            minimize_window,
+            toggle_maximize,
+            hide_window,
             check_update,
             install_update
         ])

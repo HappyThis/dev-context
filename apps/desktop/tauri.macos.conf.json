@@ -1,13 +1,19 @@
 {
   "app": {
     "windows": [{
-      "title": "DevContext Gateway",
-      "width": 860,
-      "height": 580,
-      "minWidth": 500,
-      "minHeight": 460,
+      "title": "DevContext",
+      "width": 720,
+      "height": 480,
+      "minWidth": 600,
+      "minHeight": 420,
+      "resizable": true,
+      "maximizable": true,
+      "decorations": true,
+      "shadow": true,
+      "transparent": false,
       "titleBarStyle": "Overlay",
-      "hiddenTitle": true
+      "hiddenTitle": true,
+      "center": true
     }]
   }
 }

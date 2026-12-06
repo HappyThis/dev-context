@@ -794,12 +794,3 @@ api.mount(
 @api.get("/admin/")
 def application_page():
     return FileResponse(ROOT / "server/web/index.html")
-
-
-@api.get("/assets/{name}")
-def shared_style(name: str):
-    if name not in {"app-shell.css", "style.css"}:
-        raise HTTPException(404)
-    if name == "app-shell.css":
-        return FileResponse(ROOT / "apps/gateway/ui/app-shell.css")
-    return FileResponse(ROOT / "server/web/shared/base.css")

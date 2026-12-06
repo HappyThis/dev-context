@@ -10,9 +10,17 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "DevContext Gateway",
-        "width": 940,
-        "height": 680
+        "title": "DevContext",
+        "width": 720,
+        "height": 480,
+        "minWidth": 600,
+        "minHeight": 420,
+        "resizable": true,
+        "maximizable": true,
+        "decorations": false,
+        "shadow": false,
+        "transparent": true,
+        "center": true
       }
     ],
     "security": {

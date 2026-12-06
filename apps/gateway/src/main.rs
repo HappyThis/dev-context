@@ -261,6 +261,14 @@ async fn login(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> R
     let data: Value = r.json().await.map_err(internal)?;
     store_identity(&a, &data)
 }
+async fn logout(State(a): State<App>, h: HeaderMap) -> Response {
+    browser(&a, &h)?;
+    a.db()
+        .map_err(internal)?
+        .execute("DELETE FROM identity WHERE backend=?1", [&a.backend])
+        .map_err(internal)?;
+    Ok(Json(json!({"logout": true})))
+}
 fn store_identity(a: &App, data: &Value) -> Response {
     let org = data["org"]
         .as_str()
@@ -371,7 +379,7 @@ async fn status(State(a): State<App>, h: HeaderMap) -> Response {
     let mut recent=db.prepare("SELECT kind,captured,delivered FROM activity WHERE backend=?1 AND org=?2 ORDER BY captured DESC,rowid DESC LIMIT 20").map_err(internal)?;
     let activity=recent.query_map(params![a.backend,org],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"time":r.get::<_,i64>(1)?,"delivered":r.get::<_,bool>(2)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
     Ok(Json(
-        json!({"email":identity.map(|v|v.0),"backend_unavailable":a.backend_unavailable.load(std::sync::atomic::Ordering::Relaxed),"queued":count,"repositories":repositories,"activity":activity}),
+        json!({"email":identity.map(|v|v.0),"backend":a.backend,"backend_unavailable":a.backend_unavailable.load(std::sync::atomic::Ordering::Relaxed),"queued":count,"repositories":repositories,"activity":activity}),
     ))
 }
 async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -597,15 +605,6 @@ async fn serve(a: App) -> Result<()> {
             }),
         )
         .route(
-            "/app-shell.css",
-            get(|| async {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/css")],
-                    include_str!("../ui/app-shell.css"),
-                )
-            }),
-        )
-        .route(
             "/gateway.js",
             get(|| async {
                 (
@@ -616,6 +615,7 @@ async fn serve(a: App) -> Result<()> {
         )
         .route("/status", get(status))
         .route("/login", post(login))
+        .route("/logout", post(logout))
         .route("/pair", post(pair))
         .route("/context", post(context))
         .route("/shutdown", post(shutdown))

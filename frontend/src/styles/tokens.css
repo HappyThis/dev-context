@@ -1,0 +1,485 @@
+@import "tailwindcss";
+@source "..";
+
+:root {
+  color-scheme: light;
+  /* 现代极简画布色阶（三端统一冷玉浅灰 + 电光靛蓝家族色板） */
+  --dc-canvas-outer: #eef1f6;
+  --dc-paper: #f3f5f9;
+  --dc-surface: #ffffff;
+  --dc-surface-subtle: #f7f9fc;
+  --dc-wash: #edf0f5;
+  --dc-wash-hover: #e3e8f0;
+
+  --dc-ink: #0f172a;
+  --dc-ink-secondary: #334155;
+  --dc-muted: #64748b;
+  --dc-faint: #94a3b8;
+
+  --dc-line: #e2e8f0;
+  --dc-line-subtle: #eef2f7;
+  --dc-line-strong: #cbd5e1;
+
+  /* 品牌与语义色：石墨深蓝主 CTA + 克制电光靛蓝点缀 */
+  --dc-primary: #151b2c;
+  --dc-primary-hover: #242e47;
+  --dc-accent: #4f46e5;
+  --dc-accent-hover: #4338ca;
+  --dc-accent-wash: #eef2ff;
+  --dc-accent-line: #c7d2fe;
+
+  --dc-ok: #0d7a49;
+  --dc-ok-wash: #eaf9f1;
+  --dc-ok-line: #bce8d1;
+
+  --dc-warning: #a15407;
+  --dc-warning-wash: #fff6e6;
+  --dc-warning-line: #f6d8a8;
+
+  --dc-danger: #c62444;
+  --dc-danger-wash: #fff0f3;
+  --dc-danger-line: #f8c6d1;
+
+  --dc-sans: "Inter", "PingFang SC", "SF Pro Text", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --dc-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+/* 桌面端 WinUI 3 / Fluent 2 原生系统材质（支持真 Windows 11 Mica 云母与浅/深色） */
+html.dc-mica,
+body.dc-mica {
+  background: transparent !important;
+}
+
+body.dc-desktop {
+  --dc-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+  --dc-canvas-outer: #f3f3f3;
+  --dc-win-rail: rgba(243, 243, 243, 0.28);
+  --dc-win-layer: rgba(255, 255, 255, 0.58);
+  --dc-win-card: rgba(255, 255, 255, 0.78);
+  --dc-win-card-hover: rgba(255, 255, 255, 0.94);
+  --dc-win-control: rgba(255, 255, 255, 0.72);
+  --dc-win-control-hover: rgba(249, 249, 249, 0.92);
+  --dc-win-border: rgba(0, 0, 0, 0.068);
+  --dc-win-border-strong: rgba(0, 0, 0, 0.12);
+  --dc-paper: #f3f3f3;
+  --dc-surface: #ffffff;
+  --dc-surface-subtle: #f9f9f9;
+  --dc-wash: rgba(0, 0, 0, 0.038);
+  --dc-wash-hover: rgba(0, 0, 0, 0.064);
+  --dc-ink: #1a1a1a;
+  --dc-ink-secondary: #434343;
+  --dc-muted: #5f5f5f;
+  --dc-faint: #848484;
+  --dc-line: rgba(0, 0, 0, 0.075);
+  --dc-line-subtle: rgba(0, 0, 0, 0.055);
+  --dc-line-strong: rgba(0, 0, 0, 0.14);
+  --dc-primary: #4f46e5;
+  --dc-primary-hover: #4338ca;
+  --dc-accent: #4f46e5;
+  --dc-accent-hover: #4338ca;
+  --dc-accent-wash: rgba(79, 70, 229, 0.1);
+  --dc-accent-line: rgba(79, 70, 229, 0.25);
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
+}
+
+body.dc-desktop input,
+body.dc-desktop textarea,
+body.dc-desktop .dc-selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+body.dc-desktop img,
+body.dc-desktop a,
+body.dc-desktop svg {
+  -webkit-user-drag: none;
+}
+
+/* WinUI 3 Fluent 2 深色 Mica 材质 */
+body.dc-desktop[data-theme="dark"] {
+  color-scheme: dark;
+  --dc-canvas-outer: #202020;
+  --dc-win-rail: rgba(24, 24, 24, 0.28);
+  --dc-win-layer: rgba(40, 40, 44, 0.56);
+  --dc-win-card: rgba(255, 255, 255, 0.055);
+  --dc-win-card-hover: rgba(255, 255, 255, 0.088);
+  --dc-win-control: rgba(255, 255, 255, 0.065);
+  --dc-win-control-hover: rgba(255, 255, 255, 0.1);
+  --dc-win-border: rgba(255, 255, 255, 0.075);
+  --dc-win-border-strong: rgba(255, 255, 255, 0.14);
+  --dc-paper: #202020;
+  --dc-surface: #2c2c2c;
+  --dc-surface-subtle: #252525;
+  --dc-wash: rgba(255, 255, 255, 0.055);
+  --dc-wash-hover: rgba(255, 255, 255, 0.095);
+  --dc-ink: #f3f3f3;
+  --dc-ink-secondary: #d4d4d4;
+  --dc-muted: #a3a3a3;
+  --dc-faint: #787878;
+  --dc-line: rgba(255, 255, 255, 0.08);
+  --dc-line-subtle: rgba(255, 255, 255, 0.055);
+  --dc-line-strong: rgba(255, 255, 255, 0.16);
+  --dc-primary: #6366f1;
+  --dc-primary-hover: #7478f5;
+  --dc-accent: #818cf8;
+  --dc-accent-hover: #a5b4fc;
+  --dc-accent-wash: rgba(129, 140, 248, 0.16);
+  --dc-accent-line: rgba(129, 140, 248, 0.34);
+  --dc-ok: #4ade80;
+  --dc-ok-wash: rgba(34, 197, 94, 0.14);
+  --dc-ok-line: rgba(74, 222, 128, 0.3);
+  --dc-warning: #fbbf24;
+  --dc-warning-wash: rgba(245, 158, 11, 0.14);
+  --dc-warning-line: rgba(251, 191, 36, 0.32);
+  --dc-danger: #fb7185;
+  --dc-danger-wash: rgba(244, 63, 94, 0.15);
+  --dc-danger-line: rgba(251, 113, 133, 0.32);
+}
+
+/* WinUI 3 标准扁平微描边卡片（克制 1px 轮廓，无 Web 重黑雾阴影） */
+.dc-win-card {
+  background: var(--dc-win-card);
+  border: 1px solid var(--dc-win-border);
+  border-radius: 6px;
+}
+
+.dc-win-btn {
+  background: var(--dc-win-control);
+  border: 1px solid var(--dc-win-border);
+  border-bottom-color: var(--dc-win-border-strong);
+  border-radius: 5px;
+  color: var(--dc-ink);
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.dc-win-btn:hover:not(:disabled) {
+  background: var(--dc-win-control-hover);
+}
+
+.dc-win-btn-accent {
+  background: var(--dc-primary);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-bottom-color: rgba(0, 0, 0, 0.25);
+  border-radius: 5px;
+  color: #ffffff;
+  transition: background-color 0.12s ease, filter 0.12s ease;
+}
+.dc-win-btn-accent:hover:not(:disabled) {
+  background: var(--dc-primary-hover);
+}
+.dc-win-btn-accent:active:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--dc-sans);
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--dc-ink);
+    background: var(--dc-canvas-outer);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  code,
+  pre,
+  time,
+  .font-mono {
+    font-family: var(--dc-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+:is(a, button, summary, [tabindex]):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--dc-accent) 75%, transparent);
+  outline-offset: 2px;
+}
+
+:is(input, select, textarea):focus-visible {
+  outline: none;
+}
+
+/* 极简微滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--dc-line-strong) 70%, transparent);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--dc-faint);
+}
+
+/* ── 现代精致文档排版 (.dc-prose) ──────────────────── */
+
+.dc-prose {
+  color: var(--dc-ink);
+  font-size: 14.5px;
+  line-height: 1.82;
+  overflow-wrap: anywhere;
+}
+
+.dc-prose > :first-child {
+  margin-top: 0;
+}
+.dc-prose > :last-child {
+  margin-bottom: 0;
+}
+
+.dc-prose h1 {
+  font-size: 1.55em;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.3;
+  margin: 0 0 0.8em;
+  padding-bottom: 0.45em;
+  border-bottom: 1px solid var(--dc-line-subtle);
+}
+
+.dc-prose h2 {
+  font-size: 1.2em;
+  font-weight: 660;
+  letter-spacing: -0.02em;
+  line-height: 1.4;
+  margin: 1.6em 0 0.6em;
+}
+
+.dc-prose h3 {
+  font-size: 1.04em;
+  font-weight: 640;
+  line-height: 1.45;
+  margin: 1.3em 0 0.45em;
+}
+
+.dc-prose p {
+  margin: 0.75em 0;
+  color: var(--dc-ink-secondary);
+}
+
+.dc-prose strong {
+  color: var(--dc-ink);
+  font-weight: 650;
+}
+
+.dc-prose a {
+  color: var(--dc-accent);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--dc-accent-line);
+  text-underline-offset: 3.5px;
+  transition: color 0.14s, text-decoration-color 0.14s;
+}
+.dc-prose a:hover {
+  color: var(--dc-accent-hover);
+  text-decoration-color: var(--dc-accent-hover);
+}
+
+.dc-prose ul,
+.dc-prose ol {
+  margin: 0.8em 0;
+  padding-left: 1.45em;
+  color: var(--dc-ink-secondary);
+}
+.dc-prose ul {
+  list-style-type: disc;
+}
+.dc-prose ol {
+  list-style-type: decimal;
+}
+.dc-prose li {
+  margin: 0.35em 0;
+}
+.dc-prose li::marker {
+  color: var(--dc-faint);
+}
+
+.dc-prose blockquote {
+  margin: 1.1em 0;
+  padding: 0.7em 1.05em;
+  border-left: 2.5px solid var(--dc-accent);
+  background: linear-gradient(90deg, var(--dc-accent-wash) 0%, var(--dc-surface-subtle) 100%);
+  border-radius: 0 10px 10px 0;
+  color: var(--dc-ink-secondary);
+}
+.dc-prose blockquote p {
+  margin: 0.2em 0;
+  color: inherit;
+}
+
+.dc-prose code:not(pre code) {
+  padding: 0.15em 0.45em;
+  margin: 0 0.08em;
+  border-radius: 6px;
+  background: var(--dc-wash);
+  border: 1px solid var(--dc-line);
+  color: var(--dc-ink);
+  font-size: 0.86em;
+  font-weight: 500;
+}
+
+.dc-prose .dc-code-block {
+  margin: 1.15em 0;
+  overflow: hidden;
+  border-radius: 11px;
+  border: 1px solid #23293a;
+  background: #121622;
+  box-shadow: 0 8px 24px -14px rgba(15, 23, 42, 0.38);
+}
+
+.dc-prose .dc-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.03);
+  font-family: var(--dc-mono);
+  font-size: 11px;
+  color: #8f9bb3;
+}
+
+.dc-prose .dc-code-copy {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: #c8d2e6;
+  font-family: var(--dc-sans);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.14s, color 0.14s;
+}
+.dc-prose .dc-code-copy:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.dc-prose pre {
+  margin: 0;
+  padding: 13px 16px;
+  background: transparent;
+  color: #e6ecf8;
+  overflow-x: auto;
+  font-size: 12.8px;
+  line-height: 1.65;
+}
+.dc-prose pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font-size: inherit;
+}
+
+.dc-prose table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 1.1em 0;
+  font-size: 13px;
+  border: 1px solid var(--dc-line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.dc-prose th,
+.dc-prose td {
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--dc-line-subtle);
+  text-align: left;
+}
+.dc-prose tr:last-child td {
+  border-bottom: 0;
+}
+.dc-prose th {
+  background: var(--dc-surface-subtle);
+  color: var(--dc-muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.dc-prose hr {
+  border: 0;
+  border-top: 1px solid var(--dc-line-subtle);
+  margin: 1.5em 0;
+}
+
+/* ── 流畅微动效 ────────────────────────────────────── */
+
+@keyframes dc-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dc-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes dc-dock-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.dc-animate-in {
+  animation: dc-fade-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.dc-modal-in {
+  animation: dc-modal-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.dc-dock-in {
+  animation: dc-dock-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.dc-dot-grid {
+  background-image: radial-gradient(color-mix(in srgb, var(--dc-ink) 8%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dc-animate-in,
+  .dc-modal-in,
+  .dc-dock-in,
+  * {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

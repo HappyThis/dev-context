@@ -1,7 +1,9 @@
 **
 !pyproject.toml
 !uv.lock
-!apps/gateway/ui/app-shell.css
+!frontend/
+!frontend/**
+frontend/node_modules/
 !server/
 !server/**
 !analysis/

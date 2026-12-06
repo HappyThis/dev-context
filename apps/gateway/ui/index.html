@@ -1,55 +1,13 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DevContext Gateway</title>
-  <link rel="stylesheet" href="app-shell.css"><link rel="stylesheet" href="gateway.css">
-  <script defer src="gateway.js"></script>
-</head>
-<body>
-<div id="window-grip" data-tauri-drag-region></div>
-<p id="warning" role="status"></p>
-<div id="boot" role="status">正在连接本机 Gateway…</div>
-<main id="auth" hidden>
-  <section class="welcome" aria-labelledby="welcome-name">
-    <div class="app-icon" aria-hidden="true"><b></b><b></b><b></b></div>
-    <h1 id="welcome-name">DevContext Gateway</h1>
-    <div id="connect-view">
-      <p class="intro">连接工作台，自动采集本机 Git 仓库的 Codex 轨迹。</p>
-      <button class="btn primary welcome-primary" id="pair">连接客户工作台</button>
-    </div>
-    <div id="pair-view" hidden>
-      <p class="intro" id="pair-hint"></p>
-      <output id="device-code" aria-label="设备码"></output>
-      <div class="pair-tools"><button id="reopen" class="btn">重新打开浏览器</button>
-        <a id="web-confirm" class="btn" target="_blank" rel="noopener" hidden>在浏览器确认</a>
-        <button id="renew" class="quiet">重新申请</button></div>
-    </div>
-    <form id="credentials" hidden>
-      <label>登录邮箱<input name="email" type="email" autocomplete="username" required></label>
-      <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
-      <button class="btn primary welcome-primary">登录并授权本机</button>
-    </form>
-    <p id="auth-error" role="alert"></p>
-    <button class="quiet" id="method" aria-controls="credentials" aria-expanded="false">使用邮箱和密码</button>
-  </section>
-</main>
-<div id="workspace" class="app-shell" hidden>
-  <aside class="app-rail">
-    <div class="rail-brand"><span class="brandmark" aria-hidden="true"><b></b><b></b><b></b></span><span class="brand-text">DevContext<small>Gateway</small></span></div>
-    <nav aria-label="Gateway 导航"><a href="#repositories" title="仓库采集" aria-label="仓库采集"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v12H3z"/></svg><span>仓库采集</span></a>
-    <a href="#activity" title="最近活动" aria-label="最近活动"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v14H5zM8 9h8m-8 4h6"/></svg><span>最近活动</span></a></nav>
-  </aside>
-  <div class="app-content"><header class="view-bar" data-tauri-drag-region><h1 id="title" data-tauri-drag-region>仓库采集</h1><span id="state" class="session-account"></span></header>
-    <main>
-      <section id="repo-panel" aria-label="仓库采集"><p id="queue"></p><div class="data"><table>
-        <thead><tr><th>Git 仓库</th><th>轨迹数</th><th>采集量</th><th>最近采集时间</th></tr></thead><tbody id="repos"></tbody>
-      </table></div></section>
-      <section id="activity-panel" aria-label="最近活动" hidden><div class="data"><table>
-        <thead><tr><th>时间</th><th>事件</th><th>上报状态</th></tr></thead><tbody id="events"></tbody>
-      </table></div></section>
-    </main>
-  </div>
-</div>
-<footer id="utility" hidden><span id="result" role="status"></span><button class="quiet" id="update">检查更新…</button></footer>
-</body></html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>DevContext Gateway</title>
+    <script type="module" crossorigin src="./gateway.js"></script>
+    <link rel="stylesheet" crossorigin href="./gateway.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

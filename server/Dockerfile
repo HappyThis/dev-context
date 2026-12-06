@@ -1,5 +1,12 @@
 FROM ghcr.io/astral-sh/uv:0.11.8 AS uv
 
+FROM node:22-alpine AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build:console
+
 FROM python:3.11-slim-bookworm AS backend
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
@@ -18,5 +25,5 @@ FROM backend AS worker
 CMD ["python", "-m", "server.worker"]
 
 FROM backend AS api
-COPY apps/gateway/ui/app-shell.css apps/gateway/ui/app-shell.css
+COPY --from=frontend-builder /server/web /app/server/web
 CMD ["python", "-m", "uvicorn", "server.api:api", "--host", "0.0.0.0", "--port", "17865"]
