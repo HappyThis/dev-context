@@ -184,35 +184,56 @@ def file_revision_details(project, head, path, limit=20):
     return entries
 
 
+KNOWLEDGE_CATEGORY_LABELS = {
+    "deployment": "部署与域名",
+    "external": "外部依赖",
+    "decisions": "决策与背景",
+    "operations": "运维红线",
+}
+
+
+def _doc_title(path: str, text: str) -> str:
+    match = re.search(r"(?m)^#\s+(.+)$", text or "")
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    return PurePosixPath(path).stem
+
+
 def update_indexes(remote, docs, changes):
     published = {path: text for path, text in (docs | changes).items() if text is not None}
-    directories = {PurePosixPath(".")}
+    grouped: dict[str, list[tuple[str, str]]] = {}
     for path, text in published.items():
         file = PurePosixPath(path)
-        if file.name == "index.md" and INDEX_MARKER in text:
-            if text.split(INDEX_MARKER, 1)[0].strip() == "# " + (file.parent.name or remote):
-                continue
-        directories.update(file.parents)
+        if file.name == "index.md":
+            continue
+        category = file.parts[0] if len(file.parts) > 1 else ""
+        grouped.setdefault(category, []).append((_doc_title(path, text), path))
 
-    entries = {directory: set() for directory in directories}
-    for directory in directories - {PurePosixPath(".")}:
-        entries[directory.parent].add((directory.name, directory.name + "/index.md"))
-    for path in published:
-        file = PurePosixPath(path)
-        if file.name != "index.md":
-            entries[file.parent].add((file.name, file.name))
+    ordered_categories = [c for c in KNOWLEDGE_CATEGORIES if c in grouped] + sorted(
+        c for c in grouped if c not in KNOWLEDGE_CATEGORIES
+    )
+
+    sections = []
+    for category in ordered_categories:
+        label = KNOWLEDGE_CATEGORY_LABELS.get(category, category or "其他")
+        heading = f"## {label} (`{category}/`)" if category else f"## {label}"
+        lines = [
+            f"- [{title}]({quote(path)})"
+            for title, path in sorted(grouped[category], key=lambda item: item[1])
+        ]
+        sections.append(heading + "\n\n" + "\n".join(lines))
 
     indexes = dict(changes)
-    for directory, links in entries.items():
-        path = str(directory / "index.md")
-        intro = published.get(path, "# " + (directory.name or remote)).split(INDEX_MARKER, 1)[0].rstrip()
-        listing = "\n".join(f"- [{label}]({quote(target)})" for label, target in sorted(links))
-        text = f"{intro}\n\n{INDEX_MARKER}\n{listing}\n"
-        if docs.get(path) != text:
-            indexes[path] = text
+    intro = published.get("index.md", "# " + remote).split(INDEX_MARKER, 1)[0].rstrip()
+    body = ("\n\n".join(sections) + "\n") if sections else ""
+    root_text = f"{intro}\n\n{INDEX_MARKER}\n{body}"
+    if docs.get("index.md") != root_text:
+        indexes["index.md"] = root_text
+
+    # 清理旧版二级目录 index.md，统一由根 index.md 扁平索引
     for path in published:
         file = PurePosixPath(path)
-        if file.name == "index.md" and file.parent not in directories:
+        if file.name == "index.md" and file.parent != PurePosixPath("."):
             indexes[path] = None
     return indexes
 

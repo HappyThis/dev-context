@@ -1,10 +1,40 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, FolderTree, History, RotateCcw } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Compass,
+  FileText,
+  FolderTree,
+  Globe,
+  History,
+  Link2,
+  RotateCcw,
+  ShieldAlert,
+} from "lucide-react";
 import { apiFetch } from "@/lib/api";
-import { formatBytes, formatDateTime } from "@/lib/format";
-import type { KnowledgeRevision } from "@/lib/types";
+import { CATEGORY_LABELS, formatBytes, formatDateTime, KNOWLEDGE_CATEGORIES } from "@/lib/format";
+import type { KnowledgeCategory, KnowledgeRevision } from "@/lib/types";
 import { FileTree, friendlyCategoryLabel, friendlyDocTitle } from "./FileTree";
 import { MarkdownView } from "./MarkdownView";
+
+const OVERVIEW_META: Record<KnowledgeCategory, { hint: string; icon: ReactNode }> = {
+  deployment: {
+    hint: "线上域名、入口路由、部署拓扑与发布约定",
+    icon: <Globe className="h-4 w-4" aria-hidden="true" />,
+  },
+  external: {
+    hint: "上下游接口约束、三方服务与跨团队契约",
+    icon: <Link2 className="h-4 w-4" aria-hidden="true" />,
+  },
+  decisions: {
+    hint: "架构取舍背景、历史演进原因与非显式规范",
+    icon: <Compass className="h-4 w-4" aria-hidden="true" />,
+  },
+  operations: {
+    hint: "排查经验、线上红线与环境运行注意事项",
+    icon: <ShieldAlert className="h-4 w-4" aria-hidden="true" />,
+  },
+};
 
 interface LibraryReaderProps {
   paths: string[];
@@ -229,10 +259,78 @@ export function LibraryReader({
           </div>
         )}
 
-        <article id={articleId} className="min-w-0 flex-1 px-6 py-7 md:px-11 md:py-9">
-          <div className="mx-auto max-w-[74ch]">
-            <MarkdownView text={displayedBody} documents={files} baseHash={baseHash} currentPath={activePath} />
-          </div>
+        <article id={articleId} className="min-w-0 flex-1 px-6 py-7 md:px-10 md:py-8">
+          {activePath === "index.md" && !previewRevision ? (
+            <div className="mx-auto max-w-[820px] space-y-6">
+              <div>
+                <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">
+                  项目知识概览
+                </h2>
+                <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
+                  {docCount > 0
+                    ? `当前共收录 ${docCount} 篇仓库外核心知识，按四大固定分类组织并同步给本机 Codex。`
+                    : "当前尚未收录文档。本机 Codex 产生开发会话后，可在「变更审批」中分析并入库。"}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                {KNOWLEDGE_CATEGORIES.map((category) => {
+                  const meta = OVERVIEW_META[category];
+                  const docs = paths
+                    .filter((p) => p.startsWith(`${category}/`) && !p.endsWith("/index.md"))
+                    .sort((a, b) => a.localeCompare(b));
+                  return (
+                    <div
+                      key={category}
+                      className="flex flex-col rounded-[12px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)]/55 p-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[var(--dc-ink)]">
+                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface)] text-[var(--dc-muted)]">
+                            {meta.icon}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-[13.5px] font-semibold">{CATEGORY_LABELS[category]}</div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--dc-faint)]">
+                          {docs.length}
+                        </span>
+                      </div>
+                      <p className="mt-2 text-[12px] text-[var(--dc-muted)]">{meta.hint}</p>
+
+                      {docs.length > 0 ? (
+                        <ul className="mt-3 space-y-1 border-t border-[var(--dc-line-subtle)] pt-2.5">
+                          {docs.map((docPath) => (
+                            <li key={docPath}>
+                              <a
+                                href={`${baseHash}/${encodeURIComponent(docPath)}`}
+                                className="group flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-[12.5px] font-medium text-[var(--dc-ink-secondary)] no-underline transition-colors hover:bg-[var(--dc-surface)] hover:text-[var(--dc-ink)]"
+                              >
+                                <span className="inline-flex min-w-0 items-center gap-1.5">
+                                  <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--dc-faint)] group-hover:text-[var(--dc-accent)]" />
+                                  <span className="truncate">{friendlyDocTitle(docPath, files)}</span>
+                                </span>
+                                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--dc-faint)] opacity-0 transition-opacity group-hover:opacity-100" />
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="mt-3 border-t border-[var(--dc-line-subtle)] pt-2.5 text-[12px] text-[var(--dc-faint)]">
+                          暂无收录
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="mx-auto max-w-[74ch]">
+              <MarkdownView text={displayedBody} documents={files} baseHash={baseHash} currentPath={activePath} />
+            </div>
+          )}
         </article>
       </div>
     </section>

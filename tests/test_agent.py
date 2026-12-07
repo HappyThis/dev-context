@@ -58,14 +58,16 @@ def test_offline_unit_suite_tools_budget_git_and_openapi(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         dummy_ev._compile_where([{"field": "seq; DROP TABLE events", "op": "eq", "value": 1}])
 
-    # 6. Bare Git publish, multi-level index update, and revision history work offline.
+    # 6. Bare Git publish, flat 4-category index update, and revision history work offline.
     monkeypatch.setattr(core, "DATA", tmp_path)
     proj = uuid4()
     docs0 = {}
     ch1 = core.update_indexes("example.test/app", docs0, {"deployment/prod.md": "# Prod\n\nv1\n"})
     h1 = core.publish(proj, "", ch1, "v1")
     docs1 = core.files_at(proj, h1)
-    assert "deployment/prod.md" in docs1 and "deployment/index.md" in docs1 and "index.md" in docs1
+    assert "deployment/prod.md" in docs1 and "index.md" in docs1
+    assert "deployment/index.md" not in docs1
+    assert "[Prod](deployment/prod.md)" in docs1["index.md"]
     ch2 = core.update_indexes("example.test/app", docs1, {"deployment/prod.md": "# Prod\n\nv2\n"})
     h2 = core.publish(proj, h1, ch2, "v2")
     assert core.revision_in_history(proj, h1, h2)
