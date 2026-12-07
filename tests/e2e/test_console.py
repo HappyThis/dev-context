@@ -109,7 +109,7 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
             pw.expect(dialog).not_to_be_visible()
 
             customer.reload()
-            customer.get_by_role("link", name="项目知识", exact=True).click()
+            customer.get_by_role("link", name="变更审批", exact=True).click()
             with customer.expect_response(lambda response: response.url.endswith("/analyze")) as started:
                 customer.get_by_role("button", name="立即分析", exact=True).click()
             assert started.value.status == 202
@@ -146,16 +146,16 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
                 }
             )
             approval = customer.get_by_role("region", name="知识变更")
-            pw.expect(approval.get_by_text("新增知识", exact=True)).to_have_count(2)
+            pw.expect(approval.get_by_text("新增", exact=True)).to_have_count(2)
             pw.expect(customer.get_by_text("结算兼容要求", exact=True)).to_be_visible()
-            approval.get_by_role("button", name="核对正文与证据").first.click()
+            approval.get_by_role("button", name="查看详情").first.click()
             pw.expect(approval.get_by_role("heading", name="对账字段")).to_be_visible()
             approval.get_by_role("button", name="依据与原话").click()
             pw.expect(approval.get_by_text("财务端对账规则由财务团队提供。")).to_be_visible()
             pw.expect(approval.get_by_text("使用订单号")).to_be_visible()
             customer.get_by_role("checkbox", name="保留订单号").check()
             customer.get_by_role("button", name="提交审批", exact=True).click()
-            pw.expect(customer.get_by_role("checkbox", name="保留订单号")).to_be_disabled()
+            pw.expect(approval.get_by_text("已采纳", exact=True)).to_be_visible()
 
             customer.get_by_role("link", name="项目知识", exact=True).click()
             customer.get_by_role("link", name="对账字段", exact=True).click()

@@ -13,7 +13,6 @@ import {
   LogOut,
   Play,
   Search,
-  ShieldCheck,
   Sparkles,
   User,
   XCircle,
@@ -430,74 +429,6 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   const usedBytes = knowledge.bytes ?? activeProject?.knowledge_bytes ?? 0;
   const limitBytes = knowledge.limit ?? activeProject?.knowledge_limit ?? 65536;
 
-  const projectHeaderRight =
-    area === "project" && activeProject && canApprove ? (
-      <div className="flex flex-wrap items-center gap-2">
-        {activeGrant ? (
-          <div className="inline-flex items-center gap-2 rounded-[8px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)] px-2.5 py-1 text-[12px] text-[var(--dc-warning)]">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" aria-hidden="true" />
-            <span className="font-medium">
-              整理授权 · <span className="font-mono">{activeGrant.account_email}</span>
-            </span>
-            <span className="rounded bg-[var(--dc-surface)]/80 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
-              {formatCountdown(activeGrant.expires_at, nowMs)}
-            </span>
-            <button
-              type="button"
-              disabled={revokingGrant}
-              onClick={() => void handleRevokeGrant()}
-              className="inline-flex items-center gap-1 rounded-[5px] bg-[var(--dc-surface)]/85 px-1.5 py-0.5 text-[11.5px] font-semibold text-[var(--dc-danger)] transition-colors hover:bg-[var(--dc-surface)] cursor-pointer"
-            >
-              <XCircle className="h-3 w-3" aria-hidden="true" />
-              <span>收回</span>
-            </button>
-          </div>
-        ) : (
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={<KeyRound className="h-3.5 w-3.5" aria-hidden="true" />}
-            onClick={() => setGrantModalOpen(true)}
-          >
-            临时授权整理
-          </Button>
-        )}
-
-        <span className="mx-0.5 hidden h-4 w-px bg-[var(--dc-line)] sm:inline-block" aria-hidden="true" />
-
-        <span className="hidden items-center gap-1.5 text-[12px] text-[var(--dc-muted)] tabular-nums sm:inline-flex">
-          <Activity
-            className={`h-3.5 w-3.5 ${pendingEvents > 0 ? "text-[var(--dc-accent)]" : "text-[var(--dc-faint)]"}`}
-            aria-hidden="true"
-          />
-          {pendingEvents > 0 ? (
-            <span>
-              <strong className="font-semibold text-[var(--dc-ink)]">{pendingSessions}</strong> 场会话 ·{" "}
-              <strong className="font-semibold text-[var(--dc-ink)]">{pendingEvents}</strong> 条待分析
-            </span>
-          ) : (
-            <span>暂无新轨迹</span>
-          )}
-        </span>
-
-        <Button
-          size="sm"
-          variant="primary"
-          title={
-            pendingEvents === 0
-              ? "当前已分析至最新轨迹，有新会话同步后可再次分析"
-              : "基于最新增量轨迹发起分析"
-          }
-          icon={<Play className="h-3 w-3" aria-hidden="true" />}
-          disabled={pendingEvents === 0 || Boolean(analysisProgress)}
-          loading={Boolean(analysisProgress)}
-          onClick={() => void triggerAnalyze()}
-        >
-          立即分析
-        </Button>
-      </div>
-    ) : null;
-
   return (
     <AppShell
       productLabel="客户工作台"
@@ -506,7 +437,6 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
       title={pageTitle}
       backHref={area === "project" ? "#projects" : null}
       backLabel="返回知识库列表"
-      headerRight={projectHeaderRight}
       commandItems={commandItems}
       railFooter={
         <AccountMenu
@@ -770,8 +700,8 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
             )
           ) : (
             <>
-              {/* 极简底划线视图切换条（主操作已收拢至顶栏右侧，消除双层工具条堆叠） */}
-              <div className="flex items-center justify-between border-b border-[var(--dc-line-subtle)]">
+              {/* 极简底划线视图切换条（顶栏完全纯净，动作归属各自页面） */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--dc-line-subtle)]">
                 <nav aria-label="项目视图" className="-mb-px flex items-center gap-6">
                   <a
                     href={`#project/${activeProject.id}/knowledge`}
@@ -795,33 +725,57 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                       }`}
                     >
                       <span>变更审批</span>
-                      {activeProject.pending > 0 && (
+                      {activeProject.pending > 0 ? (
                         <span className="rounded-full bg-[var(--dc-accent)] px-1.5 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-white">
                           {activeProject.pending}
                         </span>
-                      )}
+                      ) : !isReportTab && pendingEvents > 0 ? (
+                        <span
+                          title={`${pendingEvents} 条新轨迹待分析`}
+                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--dc-accent)]"
+                        />
+                      ) : null}
                     </a>
                   )}
                 </nav>
+
+                {isReportTab && canApprove && (
+                  <div className="flex items-center gap-2.5 pb-2">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--dc-muted)] tabular-nums">
+                      <Activity
+                        className={`h-3.5 w-3.5 ${pendingEvents > 0 ? "text-[var(--dc-accent)]" : "text-[var(--dc-faint)]"}`}
+                        aria-hidden="true"
+                      />
+                      {pendingEvents > 0 ? (
+                        <span>
+                          <strong className="font-semibold text-[var(--dc-ink)]">{pendingSessions}</strong> 场会话 ·{" "}
+                          <strong className="font-semibold text-[var(--dc-ink)]">{pendingEvents}</strong> 条待分析
+                        </span>
+                      ) : (
+                        <span>暂无新轨迹</span>
+                      )}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      title={
+                        pendingEvents === 0
+                          ? "当前已分析至最新轨迹，有新会话同步后可再次分析"
+                          : "基于最新增量轨迹发起分析"
+                      }
+                      icon={<Play className="h-3 w-3" aria-hidden="true" />}
+                      disabled={pendingEvents === 0 || Boolean(analysisProgress)}
+                      loading={Boolean(analysisProgress)}
+                      onClick={() => void triggerAnalyze()}
+                    >
+                      立即分析
+                    </Button>
+                  </div>
+                )}
               </div>
 
               {/* 实时分析阶段进度条 */}
               {analysisProgress && <AnalysisProgressBar state={analysisProgress} />}
-
-              {/* 只读成员说明 */}
-              {!canApprove && !isReportTab && (
-                <div className="flex items-center justify-between gap-2 rounded-[11px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-4 py-2.5 text-[12.5px] text-[var(--dc-muted)]">
-                  <span className="inline-flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-[var(--dc-faint)]" aria-hidden="true" />
-                    <span>当前为只读预览权限。如需整理知识库，请由准入审批人开启限时 Agent 整理授权。</span>
-                  </span>
-                  {activeGrant && activeGrant.account_id === account.id && (
-                    <Badge tone="warning" dot>
-                      你当前拥有临时整理权限（剩余 {formatCountdown(activeGrant.expires_at, nowMs)}）
-                    </Badge>
-                  )}
-                </div>
-              )}
 
               {/* 主内容区 */}
               {isReportTab ? (
@@ -859,6 +813,43 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                   bytes={usedBytes}
                   limit={limitBytes}
                   projectId={activeProject.id}
+                  headerActions={
+                    canApprove ? (
+                      activeGrant ? (
+                        <div className="inline-flex items-center gap-2 rounded-[7px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)] px-2.5 py-1 text-[11.5px] text-[var(--dc-warning)]">
+                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" aria-hidden="true" />
+                          <span className="font-medium">
+                            整理授权 · <span className="font-mono">{activeGrant.account_email}</span>
+                          </span>
+                          <span className="rounded bg-[var(--dc-surface)]/80 px-1.5 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums">
+                            {formatCountdown(activeGrant.expires_at, nowMs)}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={revokingGrant}
+                            onClick={() => void handleRevokeGrant()}
+                            className="inline-flex items-center gap-0.5 rounded-[5px] bg-[var(--dc-surface)]/85 px-1.5 py-0.2 text-[11px] font-semibold text-[var(--dc-danger)] transition-colors hover:bg-[var(--dc-surface)] cursor-pointer"
+                          >
+                            <XCircle className="h-3 w-3" aria-hidden="true" />
+                            <span>收回</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setGrantModalOpen(true)}
+                          className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--dc-muted)] transition-colors hover:border-[var(--dc-line-strong)] hover:text-[var(--dc-ink)] cursor-pointer"
+                        >
+                          <KeyRound className="h-3 w-3" aria-hidden="true" />
+                          <span>临时授权整理</span>
+                        </button>
+                      )
+                    ) : activeGrant && activeGrant.account_id === account.id ? (
+                      <Badge tone="warning" dot>
+                        临时整理权限中（剩余 {formatCountdown(activeGrant.expires_at, nowMs)}）
+                      </Badge>
+                    ) : null
+                  }
                 />
               )}
 

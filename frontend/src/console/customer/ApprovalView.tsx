@@ -1,10 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
-  FileCode2,
   FileDiff,
   FileText,
   History,
@@ -18,7 +16,6 @@ import { friendlyCategoryLabel } from "@/components/FileTree";
 import { MarkdownView } from "@/components/MarkdownView";
 import { apiFetch } from "@/lib/api";
 import {
-  CHANGE_ACTION_LABELS,
   formatBytes,
   formatDateTime,
   RUN_STATUS_LABELS,
@@ -33,6 +30,12 @@ interface ApprovalViewProps {
   onApproved: () => Promise<void>;
   onNotify: (message: string, tone?: "info" | "success" | "error") => void;
 }
+
+const ACTION_SHORT_LABEL: Record<SuggestionAction, string> = {
+  add: "新增",
+  modify: "修改",
+  delete: "删除",
+};
 
 const ACTION_TONE: Record<SuggestionAction, "success" | "accent" | "danger"> = {
   add: "success",
@@ -50,7 +53,51 @@ const STATUS_TONE: Record<string, "success" | "accent" | "warning" | "danger" | 
   superseded: "neutral",
 };
 
+const STATUS_DOT: Record<string, string> = {
+  ready: "bg-[var(--dc-accent)]",
+  approved: "bg-emerald-500",
+  running: "bg-amber-500",
+  queued: "bg-amber-500",
+  failed: "bg-rose-500",
+  incomplete: "bg-rose-500",
+  superseded: "bg-[var(--dc-faint)]",
+};
+
+const STATUS_TEXT: Record<string, string> = {
+  ready: "text-[var(--dc-accent)]",
+  approved: "text-[var(--dc-ok)]",
+  running: "text-[var(--dc-warning)]",
+  queued: "text-[var(--dc-warning)]",
+  failed: "text-[var(--dc-danger)]",
+  incomplete: "text-[var(--dc-danger)]",
+  superseded: "text-[var(--dc-faint)]",
+};
+
 type DetailTab = "preview" | "diff" | "evidence";
+
+function formatShortDate(value: string | number | null | undefined): string {
+  const full = formatDateTime(value);
+  if (!full) return "";
+  const currentYear = `${new Date().getFullYear()}/`;
+  return full.startsWith(currentYear) ? full.slice(currentYear.length) : full;
+}
+
+function renderInlineCode(text: string): ReactNode {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) {
+      return (
+        <code
+          key={idx}
+          className="mx-0.5 rounded-[5px] border border-[var(--dc-line)] bg-[var(--dc-wash)] px-1.5 py-0.2 font-mono text-[0.88em] text-[var(--dc-ink)]"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
 
 export function ApprovalView({
   project,
@@ -73,7 +120,6 @@ export function ApprovalView({
   const [submitting, setSubmitting] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
 
-  // 左侧分析记录列表自动加载（与项目知识目录对齐）
   useEffect(() => {
     let cancelled = false;
     setRunsLoading(true);
@@ -231,15 +277,15 @@ export function ApprovalView({
   const coveredCount = report ? Math.max(0, report.end_seq - report.start_seq) : 0;
 
   return (
-    <section className="grid min-h-[560px] grid-cols-1 overflow-hidden rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] shadow-[0_1px_4px_rgba(15,23,42,0.03)] md:grid-cols-[288px_minmax(0,1fr)]">
-      {/* 左栏：常驻分析记录列表（与项目知识目录同源） */}
+    <section className="grid min-h-[560px] grid-cols-1 overflow-hidden rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] shadow-[0_1px_4px_rgba(15,23,42,0.03)] md:grid-cols-[268px_minmax(0,1fr)]">
+      {/* 左栏：轻量分析记录列表（无厚重胶囊堆叠、单行摘要、精简时间） */}
       <aside className="flex flex-col border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/75 md:border-b-0 md:border-r">
         <div className="flex items-center justify-between px-3.5 py-3">
           <div className="flex items-center gap-1.5 text-[11.5px] font-semibold tracking-wide text-[var(--dc-muted)]">
             <History className="h-3.5 w-3.5 text-[var(--dc-faint)]" aria-hidden="true" />
             <span>分析记录</span>
             {runs.length > 0 && (
-              <span className="ml-0.5 rounded-full bg-[var(--dc-wash)] px-1.5 py-0.2 font-mono text-[10.5px] font-normal tabular-nums text-[var(--dc-muted)]">
+              <span className="ml-0.5 font-mono text-[10.5px] font-normal tabular-nums text-[var(--dc-faint)]">
                 {runs.length}
               </span>
             )}
@@ -259,7 +305,7 @@ export function ApprovalView({
 
         <nav
           aria-label="分析历史记录"
-          className={`flex-1 space-y-1 px-2 pb-3 ${
+          className={`flex-1 space-y-0.5 px-2 pb-3 ${
             mobileListOpen
               ? "block max-h-[260px] overflow-y-auto"
               : "hidden md:block md:max-h-[640px] md:overflow-y-auto"
@@ -267,14 +313,19 @@ export function ApprovalView({
         >
           {runsLoading && runs.length === 0 ? (
             <div className="space-y-1.5 px-1">
-              <div className="h-16 animate-pulse rounded-[9px] bg-[var(--dc-wash)]" />
-              <div className="h-16 animate-pulse rounded-[9px] bg-[var(--dc-wash)]" />
+              <div className="h-14 animate-pulse rounded-[9px] bg-[var(--dc-wash)]" />
+              <div className="h-14 animate-pulse rounded-[9px] bg-[var(--dc-wash)]" />
             </div>
           ) : runs.length > 0 ? (
             runs.map((run) => {
               const active = report?.id === run.id || (!report && targetRunId === run.id);
               const isNoopItem = run.status === "approved" && run.items === 0;
-              const spanCount = Math.max(0, run.end_seq - run.start_seq);
+              const statusLabel = isNoopItem ? "无需入库" : RUN_STATUS_LABELS[run.status] || run.status;
+              const dotClass = isNoopItem ? "bg-[var(--dc-faint)]" : STATUS_DOT[run.status] || "bg-[var(--dc-faint)]";
+              const textClass = isNoopItem
+                ? "text-[var(--dc-muted)]"
+                : STATUS_TEXT[run.status] || "text-[var(--dc-muted)]";
+
               return (
                 <a
                   key={run.id}
@@ -284,25 +335,26 @@ export function ApprovalView({
                   className={`block rounded-[9px] px-3 py-2.5 no-underline transition-all ${
                     active
                       ? "bg-[var(--dc-surface)] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_0_0_1px_var(--dc-line)]"
-                      : "hover:bg-[var(--dc-wash)]/75"
+                      : "hover:bg-[var(--dc-wash)]/70"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <Badge tone={isNoopItem ? "neutral" : STATUS_TONE[run.status] || "neutral"} dot>
-                      {isNoopItem ? "无需入库" : RUN_STATUS_LABELS[run.status] || run.status}
-                    </Badge>
+                    <span className={`inline-flex items-center gap-1.5 text-[11.5px] font-medium ${textClass}`}>
+                      <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                      {statusLabel}
+                    </span>
                     <span className="font-mono text-[11px] tabular-nums text-[var(--dc-faint)]">
-                      {formatDateTime(run.created)}
+                      {formatShortDate(run.created)}
                     </span>
                   </div>
-                  <p className="mt-1.5 line-clamp-2 text-[12.5px] leading-snug text-[var(--dc-ink-secondary)]">
+                  <p className="mt-1 truncate text-[12.5px] text-[var(--dc-ink-secondary)]">
                     {run.report_summary || "增量轨迹分析"}
                   </p>
-                  <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--dc-faint)] tabular-nums">
-                    {spanCount > 0 && <span>{spanCount} 条轨迹</span>}
-                    {spanCount > 0 && <span>·</span>}
-                    <span>{run.items > 0 ? `${run.items} 条建议` : "无变更"}</span>
-                  </div>
+                  {run.items > 0 && (
+                    <div className="mt-1 text-[11px] text-[var(--dc-faint)] tabular-nums">
+                      {run.items} 条建议
+                    </div>
+                  )}
                 </a>
               );
             })
@@ -314,11 +366,11 @@ export function ApprovalView({
         </nav>
       </aside>
 
-      {/* 右栏：选中分析报告与审批详情 */}
+      {/* 右栏：极简克制的报告详情与审批区 */}
       <div className="flex min-w-0 flex-col">
         {loading ? (
           <div className="space-y-4 p-6">
-            <div className="h-6 w-48 animate-pulse rounded bg-[var(--dc-wash)]" />
+            <div className="h-5 w-44 animate-pulse rounded bg-[var(--dc-wash)]" />
             <div className="h-20 animate-pulse rounded-[11px] bg-[var(--dc-wash)]" />
           </div>
         ) : error ? (
@@ -337,77 +389,70 @@ export function ApprovalView({
             </span>
             <p className="mt-3.5 text-[14px] font-semibold text-[var(--dc-ink)]">还没有分析记录</p>
             <p className="mt-1.5 max-w-[360px] text-[12.5px] leading-relaxed text-[var(--dc-muted)]">
-              当本机 Codex 在该仓库产生新的开发会话后，点击右上角「立即分析」即可提炼仓库外知识提案。
+              本机 Codex 产生新的开发会话后，点击右上角「立即分析」即可提炼仓库外知识提案。
             </p>
           </div>
         ) : (
           <>
-            {/* 报告详情顶栏 */}
+            {/* 精简报告顶栏：1 个状态标 + 1 行轻灰元信息，仅在 >1 条建议时显示展开全部 */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--dc-line-subtle)] px-6 py-3.5">
               <div className="flex flex-wrap items-center gap-2.5">
                 {isNoopReport ? (
                   <Badge tone="neutral" dot>
                     无需入库
                   </Badge>
+                ) : report.status === "approved" && items.length > 0 ? (
+                  <Badge tone="success" dot>
+                    已采纳 {acceptedCount}/{items.length}
+                  </Badge>
                 ) : (
                   <Badge tone={STATUS_TONE[report.status] || "neutral"} dot>
                     {RUN_STATUS_LABELS[report.status] || report.status}
                   </Badge>
                 )}
-                <span className="inline-flex items-center gap-1 font-mono text-[12px] text-[var(--dc-muted)] tabular-nums">
-                  <Clock className="h-3.5 w-3.5 text-[var(--dc-faint)]" aria-hidden="true" />
+                <span
+                  title={coveredCount > 0 ? `轨迹序列 #${report.start_seq + 1}–#${report.end_seq}` : undefined}
+                  className="text-[12px] text-[var(--dc-muted)] tabular-nums"
+                >
                   {formatDateTime(report.approved_at || report.created)}
+                  {coveredCount > 0 ? ` · ${coveredCount} 条轨迹` : ""}
                 </span>
-                {coveredCount > 0 && (
-                  <span
-                    title={`轨迹序列 #${report.start_seq + 1}–#${report.end_seq}`}
-                    className="rounded-full bg-[var(--dc-wash)] px-2.5 py-0.5 text-[11.5px] text-[var(--dc-muted)] tabular-nums"
-                  >
-                    覆盖 {coveredCount} 条轨迹
-                  </span>
-                )}
-                {report.status === "approved" && items.length > 0 && (
-                  <span className="rounded-full bg-[var(--dc-ok-wash)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--dc-ok)] tabular-nums">
-                    已采纳 {acceptedCount} / 共 {items.length} 条
-                  </span>
-                )}
               </div>
 
-              {items.length > 0 && report.status !== "superseded" && (
-                <Button size="sm" variant="secondary" onClick={toggleExpandAll}>
+              {items.length > 1 && report.status !== "superseded" && (
+                <button
+                  type="button"
+                  onClick={toggleExpandAll}
+                  className="text-[12px] font-medium text-[var(--dc-muted)] transition-colors hover:text-[var(--dc-ink)] cursor-pointer"
+                >
                   {expandedSet.size === items.length ? "收起全部" : "展开全部"}
-                </Button>
+                </button>
               )}
             </div>
 
             {/* 报告主体 */}
             <div className="flex-1 space-y-5 px-6 py-5">
               {report.report_summary && (
-                <div className="space-y-1.5">
-                  <div className="text-[11.5px] font-semibold tracking-wide text-[var(--dc-faint)]">
-                    分析摘要
-                  </div>
-                  <p className="max-w-[74ch] text-[13.5px] leading-[1.75] text-[var(--dc-ink-secondary)]">
-                    {report.report_summary}
-                  </p>
-                </div>
+                <p className="max-w-[74ch] text-[13.5px] leading-[1.75] text-[var(--dc-ink-secondary)]">
+                  {renderInlineCode(report.report_summary)}
+                </p>
               )}
 
               {report.status === "superseded" ? (
                 <div
                   role="status"
-                  className="rounded-[11px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-5 py-6 text-[13px] text-[var(--dc-muted)]"
+                  className="rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] px-4 py-3 text-[12.5px] text-[var(--dc-muted)]"
                 >
-                  此报告已因知识库更新或更新一轮分析而失效，请在左侧切换到最新记录。
+                  此报告已因知识库更新或新一轮分析而失效，请在左侧查看最新记录。
                 </div>
               ) : isNoopReport ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/75 px-4 py-3 text-[12.5px] text-[var(--dc-muted)]">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/75 px-4 py-3 text-[12.5px] text-[var(--dc-muted)]">
                   <span className="inline-flex items-center gap-2">
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--dc-ok)]" aria-hidden="true" />
                     <span>
                       {canSubmit
-                        ? "本次分析未发现需入库的仓库外知识，确认后推进分析进度。"
-                        : "本次分析未发现需入库的仓库外知识，分析进度已自动更新。"}
+                        ? "本次未发现需入库的仓库外知识，确认后推进分析进度。"
+                        : "本次未发现需入库的仓库外知识，分析进度已自动更新。"}
                     </span>
                   </span>
                   {canSubmit && (
@@ -423,9 +468,6 @@ export function ApprovalView({
                 </div>
               ) : items.length > 0 ? (
                 <section aria-label="知识变更" className="space-y-3">
-                  <div className="text-[11.5px] font-semibold tracking-wide text-[var(--dc-faint)]">
-                    变更提案（{items.length}）
-                  </div>
                   {items.map((item, index) => {
                     const checked = checkedSet.has(index);
                     const expanded = expandedSet.has(index);
@@ -440,50 +482,56 @@ export function ApprovalView({
                         key={`${item.path}-${index}`}
                         className={`overflow-hidden rounded-[12px] border transition-all duration-150 ${
                           checked && canSubmit
-                            ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)]/25"
+                            ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)]/20"
                             : "border-[var(--dc-line)] bg-[var(--dc-surface)] hover:border-[var(--dc-line-strong)]"
                         }`}
                       >
-                        <div className="flex items-start gap-3.5 p-4">
-                          <input
-                            id={`choice-${index}`}
-                            type="checkbox"
-                            aria-label={item.title}
-                            checked={checked}
-                            disabled={!canSubmit}
-                            onChange={() => toggleChoice(index)}
-                            className="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[var(--dc-accent)] disabled:cursor-not-allowed"
-                          />
+                        <div className="flex items-start gap-3 p-4">
+                          {canSubmit && (
+                            <input
+                              id={`choice-${index}`}
+                              type="checkbox"
+                              aria-label={item.title}
+                              checked={checked}
+                              onChange={() => toggleChoice(index)}
+                              className="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[var(--dc-accent)]"
+                            />
+                          )}
 
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <label
-                                htmlFor={`choice-${index}`}
-                                className={`flex min-w-0 flex-wrap items-center gap-2 ${canSubmit ? "cursor-pointer" : ""}`}
-                              >
-                                <Badge tone={ACTION_TONE[item.action]}>{CHANGE_ACTION_LABELS[item.action]}</Badge>
-                                {canSubmit && (
-                                  <Badge tone={checked ? "success" : "neutral"}>
-                                    {checked ? "采纳" : "不采纳"}
-                                  </Badge>
+                              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                <Badge tone={ACTION_TONE[item.action]}>{ACTION_SHORT_LABEL[item.action]}</Badge>
+                                {canSubmit ? (
+                                  <label
+                                    htmlFor={`choice-${index}`}
+                                    className="cursor-pointer text-[14px] font-semibold tracking-[-0.01em] text-[var(--dc-ink)]"
+                                  >
+                                    {item.title}
+                                  </label>
+                                ) : (
+                                  <span className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--dc-ink)]">
+                                    {item.title}
+                                  </span>
                                 )}
                                 {report.status === "approved" && (
-                                  <Badge tone={checked ? "success" : "neutral"}>
+                                  <span
+                                    className={`text-[11.5px] font-medium ${
+                                      checked ? "text-[var(--dc-ok)]" : "text-[var(--dc-faint)]"
+                                    }`}
+                                  >
                                     {checked ? "已采纳" : "未采纳"}
-                                  </Badge>
+                                  </span>
                                 )}
-                                <span className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--dc-ink)]">
-                                  {item.title}
-                                </span>
-                              </label>
+                              </div>
 
                               <button
                                 type="button"
                                 aria-expanded={expanded}
                                 onClick={() => toggleExpand(index)}
-                                className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--dc-muted)] transition-colors hover:border-[var(--dc-line-strong)] hover:bg-[var(--dc-surface-subtle)] hover:text-[var(--dc-ink)] cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[12px] font-medium text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
                               >
-                                <span>{expanded ? "收起详情" : "核对正文与证据"}</span>
+                                <span>{expanded ? "收起" : "查看详情"}</span>
                                 {expanded ? (
                                   <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
                                 ) : (
@@ -492,21 +540,14 @@ export function ApprovalView({
                               </button>
                             </div>
 
-                            <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                              <span className="rounded-[6px] bg-[var(--dc-accent-wash)] px-2 py-0.5 text-[11px] font-medium text-[var(--dc-accent)]">
-                                {friendlyCategoryLabel(category)}
-                              </span>
-                              <span className="inline-flex items-center gap-1 rounded-[6px] bg-[var(--dc-wash)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--dc-muted)]">
-                                <FileCode2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                {item.path}
-                              </span>
-                              <span className="font-mono text-[11px] text-[var(--dc-faint)] tabular-nums">
-                                证据 #{item.evidence_seq}
-                              </span>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--dc-muted)]">
+                              <span>{friendlyCategoryLabel(category)}</span>
+                              <span className="text-[var(--dc-line-strong)]">·</span>
+                              <span className="font-mono text-[var(--dc-faint)]">{item.path}</span>
                             </div>
 
-                            <p className="mt-2 text-[13px] leading-relaxed text-[var(--dc-ink-secondary)]">
-                              {item.reason}
+                            <p className="mt-2 max-w-[74ch] text-[13px] leading-relaxed text-[var(--dc-ink-secondary)]">
+                              {renderInlineCode(item.reason)}
                             </p>
 
                             {expanded && (
@@ -548,7 +589,7 @@ export function ApprovalView({
                                     }`}
                                   >
                                     <Quote className="h-3.5 w-3.5" aria-hidden="true" />
-                                    准入依据与原话
+                                    依据与原话
                                   </button>
                                 </div>
 
@@ -603,13 +644,13 @@ export function ApprovalView({
                   })}
                 </section>
               ) : (
-                <div className="rounded-[11px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] px-5 py-6 text-[13px] text-[var(--dc-muted)]">
+                <div className="rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] px-4 py-3 text-[13px] text-[var(--dc-muted)]">
                   {RUN_STATUS_LABELS[report.status] || report.status}
                 </div>
               )}
             </div>
 
-            {/* 底部审批提交栏（仅在存在待审变更条目时贴底显示） */}
+            {/* 底部审批提交栏（仅存在待审变更条目时贴底显示） */}
             {canSubmit && items.length > 0 && (
               <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--dc-line)] bg-[var(--dc-surface)]/95 px-6 py-3 backdrop-blur-md">
                 <div className="flex flex-wrap items-center gap-2.5">

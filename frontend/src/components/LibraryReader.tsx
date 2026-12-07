@@ -1,9 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, FolderTree, History, RotateCcw } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import type { KnowledgeRevision } from "@/lib/types";
-import { Badge } from "./Badge";
 import { FileTree, friendlyCategoryLabel, friendlyDocTitle } from "./FileTree";
 import { MarkdownView } from "./MarkdownView";
 
@@ -17,6 +16,7 @@ interface LibraryReaderProps {
   bytes?: number;
   limit?: number;
   projectId?: string;
+  headerActions?: ReactNode;
 }
 
 export function LibraryReader({
@@ -29,6 +29,7 @@ export function LibraryReader({
   bytes,
   limit,
   projectId,
+  headerActions,
 }: LibraryReaderProps) {
   const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -163,8 +164,8 @@ export function LibraryReader({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {previewRevision ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {previewRevision && (
               <button
                 type="button"
                 onClick={() => setPreviewRevision(null)}
@@ -173,11 +174,8 @@ export function LibraryReader({
                 <RotateCcw className="h-3 w-3" aria-hidden="true" />
                 <span>返回最新版本</span>
               </button>
-            ) : (
-              <Badge tone="success" dot>
-                只读预览
-              </Badge>
             )}
+            {headerActions}
             {projectId && Object.hasOwn(files, activePath) && (
               <button
                 type="button"
