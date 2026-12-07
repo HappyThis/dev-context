@@ -8,14 +8,17 @@ import {
   Copy,
   Globe,
   LogOut,
+  Moon,
   Plus,
   Search,
   Shield,
+  Sun,
   UserCheck,
   UserPlus,
   UserX,
   X,
 } from "lucide-react";
+import { AccountMenu } from "@/components/AccountMenu";
 import { Badge } from "@/components/Badge";
 import { BrandMark } from "@/components/BrandMark";
 import { Button } from "@/components/Button";
@@ -23,7 +26,8 @@ import { LibraryReader } from "@/components/LibraryReader";
 import { Modal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { apiFetch } from "@/lib/api";
-import { projectName, splitProjectName } from "@/lib/format";
+import { useTheme } from "@/lib/theme";
+import { formatBytes, projectName, splitProjectName } from "@/lib/format";
 import type {
   AccountSearchResult,
   AdminLibrary,
@@ -43,6 +47,7 @@ interface AdminAppProps {
 export function AdminApp({ account, onLogout }: AdminAppProps) {
   const parts = useHashParts();
   const { notify } = useToast();
+  const { theme, toggleTheme } = useTheme();
 
   const area = parts[0] || "orgs";
   const isLibraryView = area === "library";
@@ -384,30 +389,9 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
           </nav>
         </div>
 
-        {/* 底部唯一管理员身份与退出（与工作台、桌面端账号条风格统一） */}
-        <div className="mt-4 rounded-[11px] border border-[var(--dc-line)] bg-[var(--dc-surface)]/90 px-2.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <span
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-[12px] font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-                style={{ background: "linear-gradient(135deg, #6366f1 0%, #3b82f6 100%)" }}
-              >
-                {account.email.trim().charAt(0).toUpperCase() || "A"}
-              </span>
-              <span id="identity" title={account.email} className="truncate font-mono text-[11.5px] font-medium text-[var(--dc-ink)]">
-                {account.email}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void onLogout()}
-              title="退出登录"
-              className="inline-flex shrink-0 items-center gap-1 rounded-[6px] px-1.5 py-1 text-[11.5px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-danger-wash)] hover:text-[var(--dc-danger)] cursor-pointer"
-            >
-              <LogOut className="h-3 w-3" aria-hidden="true" />
-              <span>退出</span>
-            </button>
-          </div>
+        {/* 底部独立管理员账号下拉菜单（与桌面端同源） */}
+        <div className="mt-4">
+          <AccountMenu email={account.email} emailId="identity" onLogout={onLogout} />
         </div>
       </aside>
 
@@ -481,6 +465,19 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                   </Button>
                 </form>
               )}
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={theme === "dark" ? "切换浅色" : "切换深色"}
+                title={theme === "dark" ? "切换浅色" : "切换深色"}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
+              >
+                {theme === "dark" ? (
+                  <Sun className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
               <Button
                 size="sm"
                 variant="ghost"
@@ -741,7 +738,6 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                                 const isEnv = lib.remote === "@environment";
                                 const reviewerSet = new Set(lib.reviewers);
                                 const approvers = users.filter((u) => reviewerSet.has(u.id));
-                                const reviewOnlyCount = Object.values(lib.roles).filter((r) => r === "review").length;
                                 const blockedCount = Object.values(lib.roles).filter((r) => r === "none").length;
 
                                 return (
@@ -802,8 +798,10 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                                         ) : (
                                           <span className="text-[12.5px] text-[var(--dc-faint)]">未指派审批人</span>
                                         )}
-                                        {reviewOnlyCount > 0 && <Badge tone="accent">审阅 {reviewOnlyCount}</Badge>}
                                         {blockedCount > 0 && <Badge tone="neutral">禁用 {blockedCount}</Badge>}
+                                        <span className="ml-auto rounded-[6px] bg-[var(--dc-wash)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
+                                          {formatBytes(lib.bytes)} / {formatBytes(lib.limit)}
+                                        </span>
                                       </div>
                                     </td>
 

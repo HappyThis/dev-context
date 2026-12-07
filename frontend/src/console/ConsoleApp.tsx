@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import { ToastProvider } from "@/components/Toast";
+import { ThemeProvider } from "@/lib/theme";
 import { apiFetch, detectConsoleScope, setUnauthorizedHandler } from "@/lib/api";
 import type { SessionAccount } from "@/lib/types";
 import { AdminApp } from "./admin/AdminApp";
@@ -65,8 +66,10 @@ function ConsoleShell() {
 
 export function ConsoleApp() {
   return (
-    <ToastProvider>
-      <ConsoleShell />
-    </ToastProvider>
+    <ThemeProvider>
+      <ToastProvider>
+        <ConsoleShell />
+      </ToastProvider>
+    </ThemeProvider>
   );
 }

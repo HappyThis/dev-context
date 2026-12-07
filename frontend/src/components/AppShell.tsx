@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowLeft, Search } from "lucide-react";
+import { ArrowLeft, Moon, Search, Sun } from "lucide-react";
+import { useTheme } from "@/lib/theme";
 import { BrandMark } from "./BrandMark";
 import { CommandPalette, type CommandItem } from "./CommandPalette";
 
@@ -46,6 +47,7 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const [cmdOpen, setCmdOpen] = useState(false);
+  const { theme, toggleTheme } = useTheme();
 
   useEffect(() => {
     if (!commandItems || commandItems.length === 0) return;
@@ -181,9 +183,22 @@ export function AppShell({
               </div>
             </div>
 
-            {headerRight && (
-              <div className="flex shrink-0 items-center gap-2 text-[12.5px]">{headerRight}</div>
-            )}
+            <div className="flex shrink-0 items-center gap-2 text-[12.5px]">
+              {headerRight}
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={theme === "dark" ? "切换浅色" : "切换深色"}
+                title={theme === "dark" ? "切换浅色" : "切换深色"}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
+              >
+                {theme === "dark" ? (
+                  <Sun className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </div>
           </header>
 
           <main

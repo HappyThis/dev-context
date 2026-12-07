@@ -13,9 +13,16 @@ import {
 import { Badge } from "@/components/Badge";
 import { Button } from "@/components/Button";
 import { DiffView } from "@/components/DiffView";
+import { friendlyCategoryLabel } from "@/components/FileTree";
 import { MarkdownView } from "@/components/MarkdownView";
 import { apiFetch } from "@/lib/api";
-import { CHANGE_ACTION_LABELS, formatDateTime, RUN_STATUS_LABELS } from "@/lib/format";
+import {
+  CHANGE_ACTION_LABELS,
+  formatBytes,
+  formatDateTime,
+  RUN_STATUS_LABELS,
+  utf8Bytes,
+} from "@/lib/format";
 import type { AnalysisRun, ProjectSummary, RunListItem, SuggestionAction } from "@/lib/types";
 
 interface ApprovalViewProps {
@@ -26,17 +33,15 @@ interface ApprovalViewProps {
   onNotify: (message: string, tone?: "info" | "success" | "error") => void;
 }
 
-const ACTION_TONE: Record<SuggestionAction, "success" | "accent" | "warning" | "danger"> = {
+const ACTION_TONE: Record<SuggestionAction, "success" | "accent" | "danger"> = {
   add: "success",
   modify: "accent",
-  archive: "warning",
   delete: "danger",
 };
 
 const STATUS_TONE: Record<string, "success" | "accent" | "warning" | "danger" | "neutral"> = {
   ready: "accent",
   approved: "success",
-  completed: "success",
   running: "warning",
   queued: "warning",
   failed: "danger",
@@ -101,7 +106,6 @@ export function ApprovalView({
               setCheckedSet(new Set());
             }
           }
-          // 待审批且仅 1 条建议时自动展开详情，减少一次多余点击
           const autoExpand =
             data.status === "ready" && (data.suggestions?.length ?? 0) === 1 ? new Set([0]) : new Set<number>();
           setExpandedSet(autoExpand);
@@ -149,6 +153,18 @@ export function ApprovalView({
     [items, checkedSet],
   );
   const rejectedCount = items.length - acceptedCount;
+
+  const projectedBytes = useMemo(() => {
+    const simulated: Record<string, string> = { ...currentFiles };
+    items.forEach((item, idx) => {
+      if (!checkedSet.has(idx)) return;
+      if (item.action === "delete") delete simulated[item.path];
+      else simulated[item.path] = item.markdown;
+    });
+    return Object.values(simulated).reduce((sum, text) => sum + utf8Bytes(text), 0);
+  }, [currentFiles, items, checkedSet]);
+
+  const overCapacity = projectedBytes > project.knowledge_limit;
 
   function updateSelection(next: Set<number>) {
     setCheckedSet(next);
@@ -217,7 +233,10 @@ export function ApprovalView({
 
   if (error) {
     return (
-      <div role="alert" className="rounded-[12px] border border-[var(--dc-danger-line)] bg-[var(--dc-danger-wash)] p-5 text-[13.5px] text-[var(--dc-danger)]">
+      <div
+        role="alert"
+        className="rounded-[12px] border border-[var(--dc-danger-line)] bg-[var(--dc-danger-wash)] p-5 text-[13.5px] text-[var(--dc-danger)]"
+      >
         {error}
       </div>
     );
@@ -225,8 +244,8 @@ export function ApprovalView({
 
   return (
     <div className="space-y-4 pb-20">
-      {/* 现代状态与摘要横幅 */}
-      <section className="rounded-[13px] border border-[var(--dc-line)] bg-gradient-to-b from-[var(--dc-surface-subtle)] to-[var(--dc-surface)] px-4 py-4 sm:px-5">
+      {/* 状态与摘要横幅 */}
+      <section className="rounded-[14px] border border-[var(--dc-line)] bg-gradient-to-b from-[var(--dc-surface-subtle)] to-[var(--dc-surface)] px-4 py-4 sm:px-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="min-w-0 flex-1 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -245,6 +264,11 @@ export function ApprovalView({
                   {formatDateTime(report.approved_at || report.created)}
                 </span>
               )}
+              {report && (
+                <span className="rounded-full bg-[var(--dc-wash)] px-2 py-0.5 font-mono text-[11px] text-[var(--dc-muted)] tabular-nums">
+                  轨迹 #{report.start_seq + 1}–#{report.end_seq}
+                </span>
+              )}
               {report?.status === "approved" && items.length > 0 && (
                 <span className="rounded-full bg-[var(--dc-ok-wash)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--dc-ok)] tabular-nums">
                   已采纳 {acceptedCount} / 共 {items.length} 条
@@ -261,7 +285,9 @@ export function ApprovalView({
                 此报告已因知识库更新或新分析而失效，请返回「项目知识」重新发起分析。
               </p>
             ) : !report ? (
-              <p className="text-[13px] text-[var(--dc-muted)]">暂无待审批变更</p>
+              <p className="text-[13px] text-[var(--dc-muted)]">
+                暂无待审批变更。需要修改或整理已有文档时，可开启「临时授权整理」并让本机 Agent 处理。
+              </p>
             ) : null}
           </div>
 
@@ -285,7 +311,7 @@ export function ApprovalView({
         {historyOpen && (
           <div className="dc-animate-in mt-3.5 border-t border-[var(--dc-line-subtle)] pt-3.5">
             <div className="mb-2 text-[11.5px] font-semibold tracking-wide text-[var(--dc-faint)]">
-              最近分析与提案记录
+              最近分析记录
             </div>
             {historyLoading ? (
               <div className="h-14 animate-pulse rounded-[9px] bg-[var(--dc-wash)]" />
@@ -308,7 +334,7 @@ export function ApprovalView({
                           {RUN_STATUS_LABELS[run.status]}
                         </Badge>
                         <span className="truncate font-medium">
-                          {run.report_summary || (run.kind === "chat" ? "知识对话提案" : "例行轨迹分析")}
+                          {run.report_summary || "增量轨迹分析"}
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-3 font-mono text-[11.5px] text-[var(--dc-muted)] tabular-nums">
@@ -326,16 +352,7 @@ export function ApprovalView({
         )}
       </section>
 
-      {!project.can_approve && items.length > 0 && report?.status === "ready" && (
-        <section
-          role="status"
-          className="rounded-[11px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)] px-4 py-3 text-[13px] text-[var(--dc-warning)]"
-        >
-          <strong className="font-semibold">仅可审阅</strong>：你可以展开查看全部变更正文与引文依据，提交审批决定需要「审批发布」权限。
-        </section>
-      )}
-
-      {/* PR Review 级变更卡片列表 */}
+      {/* 纯粹 Yes/No 审批变更卡片 */}
       {report?.status === "superseded" ? (
         <section
           role="status"
@@ -343,7 +360,7 @@ export function ApprovalView({
         >
           <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">此报告已失效</h2>
           <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
-            请返回「项目知识」重新发起分析，或打开右上角「历史记录」查看其他版本。
+            知识库已更新，请重新点击「立即分析」或打开右上角「历史记录」。
           </p>
         </section>
       ) : (
@@ -357,6 +374,7 @@ export function ApprovalView({
                 const hasDiff = item.action === "modify" && typeof existingDoc === "string";
                 const defaultTab: DetailTab = hasDiff ? "diff" : "preview";
                 const activeTab = detailTabs[index] ?? defaultTab;
+                const category = item.path.split("/")[0];
 
                 return (
                   <article
@@ -387,7 +405,7 @@ export function ApprovalView({
                             <Badge tone={ACTION_TONE[item.action]}>{CHANGE_ACTION_LABELS[item.action]}</Badge>
                             {canSubmit && (
                               <Badge tone={checked ? "success" : "neutral"}>
-                                {checked ? "采纳" : "暂不采纳"}
+                                {checked ? "采纳" : "不采纳"}
                               </Badge>
                             )}
                             {report?.status === "approved" && (
@@ -416,12 +434,15 @@ export function ApprovalView({
                         </div>
 
                         <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                          <span className="rounded-[6px] bg-[var(--dc-accent-wash)] px-2 py-0.5 text-[11px] font-medium text-[var(--dc-accent)]">
+                            {friendlyCategoryLabel(category)}
+                          </span>
                           <span className="inline-flex items-center gap-1 rounded-[6px] bg-[var(--dc-wash)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--dc-muted)]">
                             <FileCode2 className="h-3 w-3 shrink-0" aria-hidden="true" />
                             {item.path}
                           </span>
-                          <span className="text-[11.5px] text-[var(--dc-faint)]">
-                            {item.evidence_seq !== null ? "来源：开发会话" : "来源：知识对话"}
+                          <span className="font-mono text-[11px] text-[var(--dc-faint)] tabular-nums">
+                            证据 #{item.evidence_seq}
                           </span>
                         </div>
 
@@ -456,7 +477,7 @@ export function ApprovalView({
                                 }`}
                               >
                                 <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                                {item.action === "delete" || item.action === "archive" ? "原文档内容" : "正文预览"}
+                                {item.action === "delete" ? "原文档内容" : "正文预览"}
                               </button>
                               <button
                                 type="button"
@@ -476,12 +497,12 @@ export function ApprovalView({
                               <DiffView before={existingDoc} after={item.markdown} />
                             ) : activeTab === "preview" ? (
                               <div className="rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-5 py-4">
-                                {item.action === "delete" || item.action === "archive" ? (
+                                {item.action === "delete" ? (
                                   existingDoc ? (
                                     <MarkdownView text={existingDoc} />
                                   ) : (
                                     <p className="text-[13px] text-[var(--dc-muted)]">
-                                      该文档已不在当前活跃知识库中（可能已在后续版本移除或归档）。
+                                      该文档已不在当前活跃知识库中。
                                     </p>
                                   )
                                 ) : (
@@ -494,7 +515,7 @@ export function ApprovalView({
                                   <div className="rounded-[10px] border border-[var(--dc-accent-line)]/70 bg-[var(--dc-accent-wash)]/50 p-4">
                                     <div className="mb-1 flex items-center gap-1.5 text-[12px] font-semibold text-[var(--dc-accent)]">
                                       <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                                      为什么值得沉淀
+                                      为什么无法从代码和本地运行获知
                                     </div>
                                     <p className="text-[13px] leading-relaxed text-[var(--dc-ink-secondary)]">
                                       {item.non_code_context}
@@ -504,8 +525,8 @@ export function ApprovalView({
                                 <div className="rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-4">
                                   <div className="mb-1.5 flex items-center justify-between text-[12px] text-[var(--dc-muted)]">
                                     <span className="font-semibold text-[var(--dc-ink)]">会话原话</span>
-                                    <span className="text-[11.5px]">
-                                      {item.evidence_seq !== null ? "摘自开发会话" : "来自本次知识对话"}
+                                    <span className="font-mono text-[11.5px] tabular-nums">
+                                      事件 #{item.evidence_seq}
                                     </span>
                                   </div>
                                   <div className="border-l-2 border-[var(--dc-accent)] pl-3">
@@ -525,35 +546,51 @@ export function ApprovalView({
           ) : report ? (
             <div className="rounded-[13px] border border-dashed border-[var(--dc-line-strong)] bg-[var(--dc-surface-subtle)] px-6 py-12 text-center text-[13.5px] text-[var(--dc-muted)]">
               {report.status === "ready"
-                ? "本次分析没有需要沉淀的新知识。"
+                ? "本次分析没有符合严格准入标准的新知识。"
                 : RUN_STATUS_LABELS[report.status]}
             </div>
           ) : null}
 
-          {/* 现代毛玻璃悬浮审批决策条（Floating Action Dock） */}
+          {/* 悬浮毛玻璃审批条 */}
           {canSubmit && (
-            <div className="dc-dock-in sticky bottom-4 z-20 mx-auto mt-5 flex max-w-[720px] flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--dc-line-strong)]/80 bg-[var(--dc-surface)]/92 px-4 py-3 shadow-[0_14px_38px_-12px_rgba(15,23,42,0.22)] backdrop-blur-md">
+            <div className="dc-dock-in sticky bottom-4 z-20 mx-auto mt-5 flex max-w-[780px] flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--dc-line-strong)]/80 bg-[var(--dc-surface)]/92 px-4 py-3 shadow-[0_14px_38px_-12px_rgba(15,23,42,0.22)] backdrop-blur-md">
               <div className="flex flex-wrap items-center gap-2.5">
-                <span data-tally aria-live="polite" className="text-[13px] font-medium text-[var(--dc-ink-secondary)] tabular-nums">
+                <span
+                  data-tally
+                  aria-live="polite"
+                  className="text-[13px] font-medium text-[var(--dc-ink-secondary)] tabular-nums"
+                >
                   {items.length
                     ? acceptedCount > 0
-                      ? `已选采纳 ${acceptedCount} 条，不采纳 ${rejectedCount} 条`
-                      : `暂未勾选采纳项（提交将忽略全部 ${items.length} 条）`
-                    : "本次没有需要沉淀的知识，确认后完成本轮检查"}
+                      ? `采纳 ${acceptedCount} 条 · 拒绝 ${rejectedCount} 条`
+                      : `未勾选采纳项（提交将拒绝全部 ${items.length} 条）`
+                    : "本次无新增知识，确认后推进游标"}
                 </span>
                 {items.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={toggleAllChoices}
-                    className="rounded-[6px] px-2 py-0.5 text-[12px] font-medium text-[var(--dc-accent)] transition-colors hover:bg-[var(--dc-accent-wash)] cursor-pointer"
-                  >
-                    {acceptedCount === items.length ? "清空选择" : "全选采纳"}
-                  </button>
+                  <>
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                        overCapacity
+                          ? "bg-[var(--dc-danger-wash)] font-semibold text-[var(--dc-danger)]"
+                          : "bg-[var(--dc-wash)] text-[var(--dc-muted)]"
+                      }`}
+                    >
+                      预计 {formatBytes(projectedBytes)} / {formatBytes(project.knowledge_limit)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={toggleAllChoices}
+                      className="rounded-[6px] px-2 py-0.5 text-[12px] font-medium text-[var(--dc-accent)] transition-colors hover:bg-[var(--dc-accent-wash)] cursor-pointer"
+                    >
+                      {acceptedCount === items.length ? "清空" : "全选"}
+                    </button>
+                  </>
                 )}
               </div>
               <Button
                 variant={acceptedCount > 0 || items.length === 0 ? "primary" : "secondary"}
                 loading={submitting}
+                disabled={overCapacity}
                 onClick={() => void handleSubmitDecision()}
               >
                 提交审批

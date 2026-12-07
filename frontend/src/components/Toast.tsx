@@ -44,14 +44,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         {items.map((item) => (
           <div
             key={item.id}
-            className="dc-animate-in pointer-events-auto flex items-center gap-2.5 rounded-[10px] border border-white/10 bg-[#182032] px-3.5 py-2.5 text-[13px] text-white shadow-[0_12px_32px_-8px_rgba(15,23,42,0.45)]"
+            className="dc-animate-in dc-toast pointer-events-auto flex items-center gap-2 rounded-[10px] px-3.5 py-2.5 text-[12.5px] font-medium"
           >
             {item.tone === "success" ? (
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--dc-ok)]" aria-hidden="true" />
             ) : item.tone === "error" ? (
-              <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+              <AlertCircle className="h-4 w-4 shrink-0 text-[var(--dc-danger)]" aria-hidden="true" />
             ) : (
-              <Info className="h-4 w-4 shrink-0 text-blue-300" aria-hidden="true" />
+              <Info className="h-4 w-4 shrink-0 text-[var(--dc-accent)]" aria-hidden="true" />
             )}
             <span className="leading-snug">{item.message}</span>
           </div>

@@ -96,36 +96,47 @@ def test_trace_review_publish_and_isolation(client):
     endpoint = f"/api/projects/{project}"
     assert cl.get(endpoint + "/knowledge", headers=other).status_code == 404
     assert cl.post("/api/orgs", headers=user, json={"name": "no"}).status_code == 403
-    make_run = lambda: cl.post(endpoint + "/analyze", headers=user, json={}).json()["id"]
-    assert cl.post(endpoint + "/analyze", headers=user, json={}).status_code == 403
+    assert cl.post(endpoint + "/analyze", headers=user).status_code == 403
+    # Web chat has been removed.
+    assert cl.get(endpoint + "/chat", headers=user).status_code == 404
+
     account = cl.get("/api/me", headers=user).json()["id"]
     access = f"/api/orgs/{org}/projects/{project}/access"
+
     def set_role(role):
         cl.put(access, headers=admin, json={"roles": {account: role}}).raise_for_status()
-    set_role("review")
-    old = make_run()
-    new = make_run()
+
+    # Removed 'review' tier is rejected.
+    assert cl.put(access, headers=admin, json={"roles": {account: "review"}}).status_code == 422
+
+    set_role("approve")
+    proj_view = next(p for p in cl.get("/api/projects", headers=user).json() if p["id"] == project)
+    assert proj_view["pending_events"] == 1 and proj_view["pending_sessions"] == 1
+
+    make_run = lambda: cl.post(endpoint + "/analyze", headers=user).json()["id"]
+    first_run = make_run()
+    # Calling analyze again while already queued returns the active run.
+    assert make_run() == first_run
+
     item = dict(
-        path="api/compat.md",
+        path="external/compat.md",
         action="add",
         title="Keep order_id",
-        reason="Downstream uses it",
-        non_code_context="The downstream team's settlement requirement comes from their request.",
-        markdown="# Keep order_id",
+        reason="Downstream settlement depends on order_id",
+        non_code_context="External finance settlement service is outside this repository.",
+        markdown="# Keep order_id\n\nDownstream settlement requires `order_id`.",
         quote="Keep order_id",
         evidence_seq=seq,
     )
-    for _ in (old, new):
-        assert worker.once(lambda _: report(item))
-    assert cl.post("/api/runs/" + new + "/approve", headers=user, json=decision(True)).status_code == 403
-    run_url = "/api/runs/" + new
+    assert worker.once(lambda _: report(item))
+
+    run_url = "/api/runs/" + first_run
     assert cl.get(run_url, headers=user).json()["suggestions"] == [item]
     for role in ["none", "read"]:
         set_role(role)
         for suffix in ["", "/events", "/stream"]:
             denied = cl.get(run_url + suffix, headers=user)
             assert denied.status_code == 403 and "Keep order_id" not in denied.text
-        assert cl.get(endpoint + "/chat", headers=user).status_code == 403
         assert cl.get(endpoint + "/knowledge", headers=user).status_code == (403 if role == "none" else 200)
         assert cl.get("/api/search", headers=user, params={"repository": remotes[0]}).status_code == (403 if role == "none" else 200)
         entries = [p for p in cl.get("/api/projects", headers=user).json() if p["id"] == project]
@@ -133,157 +144,281 @@ def test_trace_review_publish_and_isolation(client):
             assert not entries
         else:
             assert entries[0]["current_run"] is None and entries[0]["active_run"] is None and entries[0]["pending"] == 0
+
     set_role("approve")
-    assert cl.get("/api/runs/" + old, headers=user).json()["status"] == "superseded"
-    assert (
-        cl.post(
-            "/api/runs/" + old + "/approve", headers=user, json=decision(True)
-        ).status_code
-        == 409
-    )
-    approve = "/api/runs/" + new + "/approve"
+    approve = "/api/runs/" + first_run + "/approve"
     assert cl.post(approve, headers=user, json=decision()).status_code == 422
-    assert cl.post(run_url + "/preview", headers=user, json=decision(True)).status_code == 404
     result = cl.post(approve, headers=user, json=decision(True))
     assert result.status_code == 200, result.text
     assert cl.post(approve, headers=user, json=decision(True)).json() == result.json()
+
     assert (
-        cl.get(
-            "/api/search", headers=user, params={"repository": remotes[0], "q": "Keep"}
-        ).json()[0]["text"]
+        cl.get("/api/search", headers=user, params={"repository": remotes[0], "q": "Keep order_id"}).json()[0]["text"]
         == item["markdown"]
     )
     library = f"/api/orgs/{org}/libraries/{project}/knowledge"
-    assert cl.get(library, headers=admin).json()["files"]["api/compat.md"] == item["markdown"]
+    assert cl.get(library, headers=admin).json()["files"]["external/compat.md"] == item["markdown"]
     assert cl.get(library, headers=user).status_code == 403
     assert cl.get(f"/api/orgs/{other_org}/libraries/{project}/knowledge", headers=admin).status_code == 404
-    assert not cl.get(
-        "/api/search", headers=other, params={"repository": remotes[0], "q": "Keep"}
-    ).json()
-    assert cl.post(endpoint + "/analyze", headers=user, json={}).status_code == 409
+    assert not cl.get("/api/search", headers=other, params={"repository": remotes[0], "q": "Keep"}).json()
+    assert cl.post(endpoint + "/analyze", headers=user).status_code == 409
+
+    # Modify then delete via approval, verifying Git history remains inspectable.
     payload["event_id"] = "2"
-    cl.post("/api/traces", headers=user, json=payload)
-    delete = make_run()
-    worker.once(lambda _: report(dict(item, action="archive", markdown="")))
-    reply = cl.post(
-        "/api/runs/" + delete + "/approve", headers=user, json=decision(True)
-    )
-    assert reply.status_code == 200, reply.text
-    assert (
-        "api/compat.md"
-        not in cl.get(endpoint + "/knowledge", headers=user).json()["files"]
-    )
-    assert (
-        core.files_at(project, result.json()["head"])["api/compat.md"]
-        == item["markdown"]
-    )
-    assert "api/index.md" not in cl.get(endpoint + "/knowledge", headers=user).json()["files"]
-    assert "api/compat.md" in core.archived_paths(project, reply.json()["head"])
+    cl.post("/api/traces", headers=user, json=payload).raise_for_status()
+    mod_run = make_run()
+    modified = dict(item, action="modify", markdown="# Keep order_id\n\nUpdated rule for v2.")
+    assert worker.once(lambda _: report(modified))
+    mod_res = cl.post(f"/api/runs/{mod_run}/approve", headers=user, json=decision(True))
+    assert mod_res.status_code == 200
+    history = cl.get(endpoint + "/knowledge/history", headers=user, params={"path": "external/compat.md"}).json()
+    assert len(history["revisions"]) == 2
+    old_doc = cl.get(
+        endpoint + "/knowledge/history",
+        headers=user,
+        params={"path": "external/compat.md", "revision": result.json()["head"]},
+    ).json()
+    assert old_doc["text"] == item["markdown"]
+
     payload["event_id"] = "3"
     cl.post("/api/traces", headers=user, json=payload).raise_for_status()
-    restore = make_run()
-    assert worker.once(lambda _: report(item))
-    restored = cl.post(f"/api/runs/{restore}/approve", headers=user, json=decision(True)).json()
-    assert "api/compat.md" not in core.archived_paths(project, restored["head"])
-    payload["event_id"] = "4"
-    cl.post("/api/traces", headers=user, json=payload).raise_for_status()
-    delete = make_run()
+    del_run = make_run()
     assert worker.once(lambda _: report(dict(item, action="delete", markdown="", non_code_context=None)))
-    removed = cl.post(f"/api/runs/{delete}/approve", headers=user, json=decision(True)).json()
-    assert "api/compat.md" not in core.files_at(project, removed["head"])
-    assert "api/compat.md" not in core.archived_paths(project, removed["head"])
-    assert core.file_at(project, restored["head"], "api/compat.md") == item["markdown"]
+    removed = cl.post(f"/api/runs/{del_run}/approve", headers=user, json=decision(True)).json()
+    assert "external/compat.md" not in core.files_at(project, removed["head"])
+    assert "external/index.md" not in cl.get(endpoint + "/knowledge", headers=user).json()["files"]
+    assert core.file_at(project, mod_res.json()["head"], "external/compat.md") == modified["markdown"]
+
     env = next(p["id"] for p in projects if p["remote"] == "@environment")
     assign_reviewer(cl, admin, org, env, user)
-    assert cl.post(f"/api/projects/{env}/analyze", headers=user, json={}).status_code == 202
-    account = cl.get("/api/me", headers=user).json()["id"]
-    assert (
-        cl.put(
-            f"/api/orgs/{org}/accounts/{account}?enabled=false", headers=admin
-        ).status_code
-        == 200
-    )
+    assert cl.post(f"/api/projects/{env}/analyze", headers=user).status_code == 202
+
+    assert cl.put(f"/api/orgs/{org}/accounts/{account}?enabled=false", headers=admin).status_code == 200
     assert cl.get("/api/me", headers=user).status_code == 401
 
 
-def test_chat_uses_the_same_approval_and_checks_baseline(client):
+def test_temporary_write_grant_and_direct_agent_edit(client, monkeypatch):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
-    org, user = tenant(cl, admin, "chat")
-    project = cl.get("/api/projects", headers=user).json()[0]["id"]
-    path = f"/api/projects/{project}"
-    assign_reviewer(cl, admin, org, project, user)
-    draft = {"path": "index.md", "baseline": "", "message": "Add the VPN rule"}
-    run = cl.post(path + "/chat", headers=user, json=draft).json()["id"]
-    assert cl.post(path + "/chat", headers=user, json=draft).status_code == 409
-    item = dict(path="network/vpn.md", action="add", title="VPN", reason="Requested rule",
-                markdown="# VPN", quote="Add the VPN rule", evidence_seq=None,
-                non_code_context="Company access rules were given directly by the user.")
-    assert worker.once(lambda _: report(item, message="Report ready"))
-    assert not cl.get(path + "/knowledge", headers=user).json()["files"]
-    turn = cl.get(path + "/chat", headers=user).json()[0]
-    assert turn["reply"]["message"] == "Report ready" and turn["has_report"]
-    assert "event: end" in cl.get("/api/runs/" + run + "/stream", headers=user).text
-    assert cl.post("/api/runs/" + run + "/approve", headers=user, json=decision(True)).status_code == 200
-    assert cl.get(path + "/knowledge", headers=user).json()["files"]["network/vpn.md"] == "# VPN"
-    assert cl.post(path + "/chat", headers=user, json=draft).status_code == 409
-    assert cl.post(path + "/chat", headers=user, json=dict(draft, path="../outside.md")).status_code == 422
+    org, approver = tenant(cl, admin, "grant-org")
+    dev_created = cl.post(
+        f"/api/orgs/{org}/accounts",
+        json={"email": "dev@example.test"},
+        headers=admin,
+    ).json()
+    dev = auth(cl, dev_created["email"], dev_created["initial_password"])
+    dev_id = cl.get("/api/me", headers=dev).json()["id"]
 
-
-def test_git_identities_and_evidence():
-    assert core.normalize_remote(
-        "ssh://git@example.com/team/a.git"
-    ) == core.normalize_remote("https://user:password@EXAMPLE.com/team/a.git")
-    assert (
-        core.normalize_remote("ssh://git@example.com:2222/team/a")
-        != "example.com/team/a"
+    repo = "https://example.test/team/orders.git"
+    cl.post(
+        "/api/traces",
+        headers=dev,
+        json={
+            "remotes": [repo],
+            "kind": "UserPromptSubmit",
+            "session_id": "s1",
+            "event_id": "e1",
+            "occurred_at": "2026-12-04T12:00:00Z",
+            "body": {"prompt": "Deployed at prod.orders.internal"},
+        },
+    ).raise_for_status()
+    project = next(
+        p["id"] for p in cl.get("/api/projects", headers=approver).json() if p["remote"].endswith("/orders")
     )
+    assign_reviewer(cl, admin, org, project, approver)
+
+    write_payload = {
+        "repository": repo,
+        "action": "write",
+        "path": "deployment/prod.md",
+        "markdown": "# 生产部署\n\n域名：`prod.orders.internal`",
+    }
+    # Default: even approver cannot write via Agent MCP without an active temporary grant.
+    assert cl.post("/api/knowledge/write", headers=approver, json=write_payload).status_code == 403
+    assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
+    # Non-approver cannot grant temporary write access.
+    assert cl.post(f"/api/projects/{project}/write-grant", headers=dev, json={"duration_minutes": 15}).status_code == 403
+
+    # Approver grants temporary 30m write access to dev.
+    granted = cl.post(
+        f"/api/projects/{project}/write-grant",
+        headers=approver,
+        json={"account_id": dev_id, "duration_minutes": 30, "note": "整理部署信息"},
+    )
+    assert granted.status_code == 201, granted.text
+    assert granted.json()["active_grant"]["account_id"] == dev_id
+
+    # Dev inspects files & grant via gateway endpoint, then writes directly to bare Git.
+    info = cl.get("/api/knowledge/files", headers=dev, params={"repository": repo}).json()
+    assert info["write_grant"]["account_id"] == dev_id
+
+    # Reject invalid custom category folder and plaintext secret.
+    assert cl.post(
+        "/api/knowledge/write",
+        headers=dev,
+        json=dict(write_payload, path="custom/prod.md"),
+    ).status_code == 422
+    assert cl.post(
+        "/api/knowledge/write",
+        headers=dev,
+        json=dict(write_payload, markdown="# Secret\n\nsk-live-1234567890abcdefghij123456"),
+    ).status_code == 422
+
+    # Valid direct write succeeds.
+    written = cl.post("/api/knowledge/write", headers=dev, json=write_payload)
+    assert written.status_code == 200, written.text
+    head1 = written.json()["head"]
+    assert cl.get(f"/api/projects/{project}/knowledge", headers=dev).json()["files"]["deployment/prod.md"] == write_payload["markdown"]
+
+    # Stale baseline check prevents silent overwrite.
+    assert cl.post(
+        "/api/knowledge/write",
+        headers=dev,
+        json=dict(write_payload, baseline="", markdown="# Updated"),
+    ).status_code == 409
+
+    # Capacity limit enforced on direct write.
+    monkeypatch.setenv("DEVCONTEXT_KNOWLEDGE_BYTES", "200")
+    assert cl.post(
+        "/api/knowledge/write",
+        headers=dev,
+        json=dict(write_payload, baseline=head1, markdown="# Big\n\n" + "x" * 300),
+    ).status_code == 409
+    monkeypatch.delenv("DEVCONTEXT_KNOWLEDGE_BYTES", raising=False)
+
+    # Delete via grant works and records audit commit.
+    deleted = cl.post(
+        "/api/knowledge/write",
+        headers=dev,
+        json={"repository": repo, "action": "delete", "path": "deployment/prod.md", "baseline": head1},
+    )
+    assert deleted.status_code == 200
+    assert "deployment/prod.md" not in cl.get(f"/api/projects/{project}/knowledge", headers=dev).json()["files"]
+
+    # Revoking grant immediately blocks further writes.
+    assert cl.delete(f"/api/projects/{project}/write-grant", headers=approver).status_code == 200
+    assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
+
+    # Re-grant, then test automatic expiration & cascade revocation when role downgraded to none.
+    cl.post(
+        f"/api/projects/{project}/write-grant",
+        headers=approver,
+        json={"account_id": dev_id, "duration_minutes": 15},
+    ).raise_for_status()
+    with core.connect() as db:
+        db.execute("UPDATE knowledge_write_grants SET expires_at=now()-interval '1 second' WHERE project=%s", (project,))
+    assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
+
+    cl.post(
+        f"/api/projects/{project}/write-grant",
+        headers=approver,
+        json={"account_id": dev_id, "duration_minutes": 15},
+    ).raise_for_status()
+    cl.put(
+        f"/api/orgs/{org}/projects/{project}/access",
+        headers=admin,
+        json={"roles": {dev_id: "none"}},
+    ).raise_for_status()
+    assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
+
+
+def test_git_identities_strict_paths_secrets_and_capacity(monkeypatch):
+    assert core.normalize_remote("ssh://git@example.com/team/a.git") == core.normalize_remote(
+        "https://user:password@EXAMPLE.com/team/a.git"
+    )
+    assert core.normalize_remote("ssh://git@example.com:2222/team/a") != "example.com/team/a"
+
+    assert core.valid_knowledge_path("deployment/prod-domain.md")
+    assert core.valid_knowledge_path("external/finance_contract.md")
+    assert not core.valid_knowledge_path("custom/anything.md")
+    assert not core.valid_knowledge_path("deployment/sub/nested.md")
+    assert not core.valid_knowledge_path("deployment/index.md")
+    assert not core.valid_knowledge_path("index.md")
+    assert not core.valid_knowledge_path("deployment/BadCase.md")
+
+    assert core.detect_secret("Use Vault path prod/orders for API keys") is None
+    assert core.detect_secret("sk-proj-1234567890abcdefghij12345") is not None
+    assert core.detect_secret("-----BEGIN RSA PRIVATE KEY-----\nabc") is not None
+    assert core.detect_secret("postgres://admin:supersecret@db.internal/app") is not None
+
     suggestion = dict(
-        path="api/item.md",
+        path="deployment/prod.md",
         action="add",
-        title="test",
-        reason="test",
-        non_code_context="An external constraint.",
-        markdown="ok",
+        title="Production host",
+        reason="Production domain is external",
+        non_code_context="Deployment domain cannot be learned from reading or running the repo.",
+        markdown="# Prod\n\nDomain: prod.example.com",
         evidence_seq=1,
         quote="missing",
     )
-    with pytest.raises(ValueError):
-        worker.check([Suggestion.model_validate(suggestion)], SimpleNamespace(
-            documents={}, trace=lambda seq: {"seq": seq, "body": {"prompt": "unrelated"}},
-        ))
-    with pytest.raises(ValueError, match="代码以外"):
-        worker.check([Suggestion.model_validate(dict(suggestion, non_code_context=None))], SimpleNamespace(
-            documents={}, trace=lambda seq: {"seq": seq, "body": {"prompt": "missing"}},
-        ))
+    fake_ev = SimpleNamespace(
+        remote="example.test/app",
+        documents={},
+        trace=lambda seq: {"seq": seq, "body": {"prompt": "unrelated"}},
+    )
+    with pytest.raises(ValueError, match="核对"):
+        worker.check([Suggestion.model_validate(suggestion)], fake_ev)
+
+    fake_ev_ok = SimpleNamespace(
+        remote="example.test/app",
+        documents={},
+        trace=lambda seq: {"seq": seq, "body": {"prompt": "prod.example.com"}},
+    )
+    with pytest.raises(ValueError, match="固定 4 个分类"):
+        worker.check([Suggestion.model_validate(dict(suggestion, path="api/custom.md", quote="prod.example.com"))], fake_ev_ok)
+
+    with pytest.raises(ValueError, match="明文密钥"):
+        worker.check(
+            [
+                Suggestion.model_validate(
+                    dict(
+                        suggestion,
+                        quote="prod.example.com",
+                        markdown="# Prod\n\nToken: ghp_1234567890abcdefghijklmnop",
+                    )
+                )
+            ],
+            fake_ev_ok,
+        )
+
+    monkeypatch.setenv("DEVCONTEXT_KNOWLEDGE_BYTES", "120")
+    with pytest.raises(ValueError, match="总容量"):
+        worker.check(
+            [
+                Suggestion.model_validate(
+                    dict(suggestion, quote="prod.example.com", markdown="# Prod\n\n" + "a" * 200)
+                )
+            ],
+            fake_ev_ok,
+        )
 
 
-def test_device_code_and_reviewer_permissions(client):
+def test_device_code_and_approver_permissions(client):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
     org, user = tenant(cl, admin, "device")
     device = cl.post("/api/devices/start").json()
-    poll = lambda: cl.post(
-        "/api/devices/poll", json={"device_code": device["device_code"]}
-    )
+    poll = lambda: cl.post("/api/devices/poll", json={"device_code": device["device_code"]})
     assert poll().json()["status"] == "pending"
-    assert (
-        cl.post(
-            "/api/devices/authorize",
-            json={"user_code": device["user_code"]},
-            headers=user,
-        ).status_code
-        == 200
-    )
+    assert cl.post("/api/devices/authorize", json={"user_code": device["user_code"]}, headers=user).status_code == 200
     result = poll().json()
     assert result["org"] == org and result["email"] == "device@example.test"
     assert poll().status_code == 410
-    project = cl.get("/api/projects", headers=user).json()[0]["id"]
-    new = cl.post(
-        f"/api/orgs/{org}/accounts",
-        json={"email": "reviewer@example.test"},
-        headers=admin,
-    ).json()
+
+    cl.post(
+        "/api/traces",
+        headers=user,
+        json={
+            "remotes": ["https://example.test/team/app.git"],
+            "kind": "UserPromptSubmit",
+            "session_id": "s1",
+            "event_id": "e1",
+            "occurred_at": "2026-12-04T12:00:00Z",
+            "body": {"prompt": "fact"},
+        },
+    ).raise_for_status()
+    project = next(p["id"] for p in cl.get("/api/projects", headers=user).json() if p["remote"] != "@environment")
+    new = cl.post(f"/api/orgs/{org}/accounts", json={"email": "reviewer@example.test"}, headers=admin).json()
     reviewer = auth(cl, new["email"], new["initial_password"])
     reviewer_id = cl.get("/api/me", headers=reviewer).json()["id"]
     cl.put(
@@ -291,19 +426,12 @@ def test_device_code_and_reviewer_permissions(client):
         json={"accounts": [reviewer_id]},
         headers=admin,
     ).raise_for_status()
-    doc = {"baseline": "", "path": "index.md", "message": "Add a test note"}
-    assert (
-        cl.post(f"/api/projects/{project}/chat", headers=user, json=doc).status_code
-        == 403
-    )
-    assert (
-        cl.post(f"/api/projects/{project}/chat", headers=reviewer, json=doc).status_code
-        == 202
-    )
+    assert cl.post(f"/api/projects/{project}/analyze", headers=user).status_code == 403
+    assert cl.post(f"/api/projects/{project}/analyze", headers=reviewer).status_code == 202
 
     cl.put(f"/api/orgs/{org}/projects/{project}/reviewers", headers=admin, json={"accounts": []}).raise_for_status()
     assert not cl.get("/api/projects", headers=reviewer).json()[0]["can_approve"]
-    assert cl.post(f"/api/projects/{project}/chat", headers=reviewer, json=doc).status_code == 403
+    assert cl.post(f"/api/projects/{project}/analyze", headers=reviewer).status_code == 403
 
 
 def test_approve_while_new_evidence_is_being_analyzed(client):
@@ -318,23 +446,17 @@ def test_approve_while_new_evidence_is_being_analyzed(client):
         "event_id": "1",
         "occurred_at": "2026-12-04T13:00:00Z",
     }
-    post = lambda path, body: cl.post(path, headers=u, json=body)
+    post = lambda path, body=None: cl.post(path, headers=u, json=body)
     first = post("/api/traces", payload).json()["seq"]
-    project = next(
-        p["id"]
-        for p in cl.get("/api/projects", headers=u).json()
-        if p["remote"] != "@environment"
-    )
+    project = next(p["id"] for p in cl.get("/api/projects", headers=u).json() if p["remote"] != "@environment")
     assign_reviewer(cl, admin, org, project, u)
     path = f"/api/projects/{project}/analyze"
-    r = post(path, {}).json()["id"]
+    r = post(path).json()["id"]
     worker.once(lambda _: report())
     last = post("/api/traces", dict(payload, event_id="2")).json()["seq"]
-    stale = post(path, {}).json()["id"]
+    stale = post(path).json()["id"]
     post("/api/runs/" + r + "/approve", decision()).raise_for_status()
     assert cl.get("/api/runs/" + stale, headers=u).json()["status"] == "superseded"
     with core.connect() as c:
-        run = c.execute(
-            "SELECT * FROM runs WHERE project=%s AND status='queued'", (project,)
-        ).fetchone()
+        run = c.execute("SELECT * FROM runs WHERE project=%s AND status='queued'", (project,)).fetchone()
         assert run["start_seq"] == first and run["end_seq"] == last

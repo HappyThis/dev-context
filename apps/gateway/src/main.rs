@@ -502,6 +502,57 @@ async fn search(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> 
     }
     Ok(Json(r.json().await.map_err(internal)?))
 }
+async fn knowledge_files(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    ipc(&a, &h)?;
+    let (_, _, token) = a
+        .identity()
+        .map_err(internal)?
+        .ok_or((StatusCode::UNAUTHORIZED, "login required".into()))?;
+    let repository = body["repository"]
+        .as_str()
+        .ok_or((StatusCode::BAD_REQUEST, "repository required".into()))?;
+    let mut query = vec![("repository", repository)];
+    if let Some(path) = body["path"].as_str() {
+        query.push(("path", path));
+    }
+    let r = a
+        .client
+        .get(format!("{}/api/knowledge/files", a.backend))
+        .bearer_auth(&token)
+        .query(&query)
+        .send()
+        .await
+        .map_err(internal)?;
+    let status = r.status();
+    a.check_auth_status(status, &token).map_err(internal)?;
+    if !status.is_success() {
+        let detail = r.text().await.unwrap_or_else(|_| "knowledge read failed".into());
+        return Err((status, detail));
+    }
+    Ok(Json(r.json().await.map_err(internal)?))
+}
+async fn knowledge_write(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    ipc(&a, &h)?;
+    let (_, _, token) = a
+        .identity()
+        .map_err(internal)?
+        .ok_or((StatusCode::UNAUTHORIZED, "login required".into()))?;
+    let r = a
+        .client
+        .post(format!("{}/api/knowledge/write", a.backend))
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(internal)?;
+    let status = r.status();
+    a.check_auth_status(status, &token).map_err(internal)?;
+    if !status.is_success() {
+        let detail = r.text().await.unwrap_or_else(|_| "knowledge write failed".into());
+        return Err((status, detail));
+    }
+    Ok(Json(r.json().await.map_err(internal)?))
+}
 async fn shutdown(State(app): State<App>, h: HeaderMap) -> Response {
     ipc(&app, &h)?;
     app.shutdown.notify_one();
@@ -621,6 +672,8 @@ async fn serve(a: App) -> Result<()> {
         .route("/shutdown", post(shutdown))
         .route("/capture", post(capture))
         .route("/search", post(search))
+        .route("/knowledge/files", post(knowledge_files))
+        .route("/knowledge/write", post(knowledge_write))
         .with_state(a);
     axum::serve(listener, router)
         .with_graceful_shutdown(async move { signal.notified().await })
@@ -628,15 +681,19 @@ async fn serve(a: App) -> Result<()> {
     Ok(())
 }
 async fn call(a: &App, path: &str, body: &Value) -> Result<Value> {
-    Ok(a.client
+    let response = a
+        .client
         .post(a.endpoint(path))
         .header("x-devcontext-local", &a.local_token)
         .json(body)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        let detail = response.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status}: {detail}").into());
+    }
+    Ok(response.json().await?)
 }
 async fn mcp(a: &App) -> Result<()> {
     for line in io::stdin().lock().lines() {
@@ -644,17 +701,66 @@ async fn mcp(a: &App) -> Result<()> {
         let Some(id) = req.get("id") else { continue };
         let result = match req["method"].as_str() {
             Some("initialize") => {
-                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"devcontext","version":"0.1.0"}})
+                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"devcontext","version":"0.2.0"}})
             }
             Some("tools/list") => {
-                json!({"tools":[{"name":"search_knowledge","description":"Search the published knowledge of a repository by its Git remote URL","inputSchema":{"type":"object","properties":{"repository":{"type":"string"},"query":{"type":"string"}},"required":["repository"]}}]})
-            }
-            Some("tools/call") if req["params"]["name"] == "search_knowledge" => {
-                match call(a, "search", &req["params"]["arguments"]).await {
-                    Ok(v) => json!({"content":[{"type":"text","text":serde_json::to_string(&v)?}]}),
-                    Err(e) => {
-                        json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]})
+                json!({"tools":[
+                    {
+                        "name":"search_knowledge",
+                        "description":"Search the published knowledge of a repository by its Git remote URL (or @environment)",
+                        "inputSchema":{
+                            "type":"object",
+                            "properties":{
+                                "repository":{"type":"string"},
+                                "query":{"type":"string"}
+                            },
+                            "required":["repository"]
+                        }
+                    },
+                    {
+                        "name":"read_knowledge",
+                        "description":"List knowledge files, capacity usage, and temporary write grant status for a repository, or read one full Markdown file by path",
+                        "inputSchema":{
+                            "type":"object",
+                            "properties":{
+                                "repository":{"type":"string"},
+                                "path":{"type":"string"}
+                            },
+                            "required":["repository"]
+                        }
+                    },
+                    {
+                        "name":"write_knowledge",
+                        "description":"Create, update, or delete a knowledge file under deployment/, external/, decisions/, or operations/. Requires an active temporary write grant opened in the DevContext web console.",
+                        "inputSchema":{
+                            "type":"object",
+                            "properties":{
+                                "repository":{"type":"string"},
+                                "action":{"type":"string","enum":["write","delete"]},
+                                "path":{"type":"string"},
+                                "markdown":{"type":"string"},
+                                "baseline":{"type":"string"}
+                            },
+                            "required":["repository","action","path"]
+                        }
                     }
+                ]})
+            }
+            Some("tools/call") => {
+                let endpoint = match req["params"]["name"].as_str() {
+                    Some("search_knowledge") => Some("search"),
+                    Some("read_knowledge") => Some("knowledge/files"),
+                    Some("write_knowledge") => Some("knowledge/write"),
+                    _ => None,
+                };
+                match endpoint {
+                    Some(target) => match call(a, target, &req["params"]["arguments"]).await {
+                        Ok(v) => json!({"content":[{"type":"text","text":serde_json::to_string(&v)?}]}),
+                        Err(e) => {
+                            json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]})
+                        }
+                    },
+                    None => json!({"isError":true,"content":[{"type":"text","text":"Unknown tool"}]}),
                 }
             }
             Some("ping") => json!({}),

@@ -39,9 +39,50 @@
   --dc-danger: #c62444;
   --dc-danger-wash: #fff0f3;
   --dc-danger-line: #f8c6d1;
+  --dc-specular: rgba(255, 255, 255, 0.85);
 
   --dc-sans: "Inter", "PingFang SC", "SF Pro Text", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --dc-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+/* Web 端深色主题（与桌面端深色材质同源） */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --dc-canvas-outer: #111318;
+  --dc-paper: #14161c;
+  --dc-surface: #1b1e26;
+  --dc-surface-subtle: #161920;
+  --dc-wash: rgba(255, 255, 255, 0.06);
+  --dc-wash-hover: rgba(255, 255, 255, 0.1);
+
+  --dc-ink: #f1f5f9;
+  --dc-ink-secondary: #cbd5e1;
+  --dc-muted: #94a3b8;
+  --dc-faint: #64748b;
+
+  --dc-line: rgba(255, 255, 255, 0.09);
+  --dc-line-subtle: rgba(255, 255, 255, 0.055);
+  --dc-line-strong: rgba(255, 255, 255, 0.16);
+
+  --dc-primary: #f1f5f9;
+  --dc-primary-hover: #ffffff;
+  --dc-accent: #818cf8;
+  --dc-accent-hover: #a5b4fc;
+  --dc-accent-wash: rgba(129, 140, 248, 0.14);
+  --dc-accent-line: rgba(129, 140, 248, 0.32);
+
+  --dc-ok: #4ade80;
+  --dc-ok-wash: rgba(34, 197, 94, 0.14);
+  --dc-ok-line: rgba(74, 222, 128, 0.3);
+
+  --dc-warning: #fbbf24;
+  --dc-warning-wash: rgba(245, 158, 11, 0.14);
+  --dc-warning-line: rgba(251, 191, 36, 0.32);
+
+  --dc-danger: #fb7185;
+  --dc-danger-wash: rgba(244, 63, 94, 0.15);
+  --dc-danger-line: rgba(251, 113, 133, 0.32);
+  --dc-specular: rgba(255, 255, 255, 0.07);
 }
 
 /* 桌面端 WinUI 3 / Fluent 2 原生系统材质（支持真 Windows 11 Mica 云母与浅/深色） */
@@ -51,34 +92,35 @@ body.dc-mica {
 }
 
 body.dc-desktop {
-  --dc-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
-  --dc-canvas-outer: #f3f3f3;
-  --dc-win-rail: rgba(243, 243, 243, 0.28);
-  --dc-win-layer: rgba(255, 255, 255, 0.58);
-  --dc-win-card: rgba(255, 255, 255, 0.78);
-  --dc-win-card-hover: rgba(255, 255, 255, 0.94);
-  --dc-win-control: rgba(255, 255, 255, 0.72);
-  --dc-win-control-hover: rgba(249, 249, 249, 0.92);
-  --dc-win-border: rgba(0, 0, 0, 0.068);
-  --dc-win-border-strong: rgba(0, 0, 0, 0.12);
-  --dc-paper: #f3f3f3;
+  --dc-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --dc-canvas-outer: #f5f6f8;
+  --dc-win-rail: rgba(245, 246, 248, 0.32);
+  --dc-win-layer: #f7f8fa;
+  --dc-win-card: #ffffff;
+  --dc-win-card-hover: #fbfcfd;
+  --dc-win-control: #ffffff;
+  --dc-win-control-hover: #f3f4f6;
+  --dc-win-border: rgba(15, 23, 42, 0.08);
+  --dc-win-border-strong: rgba(15, 23, 42, 0.14);
+  --dc-paper: #f5f6f8;
   --dc-surface: #ffffff;
-  --dc-surface-subtle: #f9f9f9;
-  --dc-wash: rgba(0, 0, 0, 0.038);
-  --dc-wash-hover: rgba(0, 0, 0, 0.064);
-  --dc-ink: #1a1a1a;
-  --dc-ink-secondary: #434343;
-  --dc-muted: #5f5f5f;
-  --dc-faint: #848484;
-  --dc-line: rgba(0, 0, 0, 0.075);
-  --dc-line-subtle: rgba(0, 0, 0, 0.055);
-  --dc-line-strong: rgba(0, 0, 0, 0.14);
-  --dc-primary: #4f46e5;
-  --dc-primary-hover: #4338ca;
+  --dc-surface-subtle: #f8f9fb;
+  --dc-wash: rgba(15, 23, 42, 0.045);
+  --dc-wash-hover: rgba(15, 23, 42, 0.075);
+  --dc-ink: #0f172a;
+  --dc-ink-secondary: #334155;
+  --dc-muted: #64748b;
+  --dc-faint: #94a3b8;
+  --dc-line: rgba(15, 23, 42, 0.085);
+  --dc-line-subtle: rgba(15, 23, 42, 0.055);
+  --dc-line-strong: rgba(15, 23, 42, 0.15);
+  --dc-primary: #151b2c;
+  --dc-primary-hover: #242e47;
+  --dc-primary-ink: #ffffff;
   --dc-accent: #4f46e5;
   --dc-accent-hover: #4338ca;
-  --dc-accent-wash: rgba(79, 70, 229, 0.1);
-  --dc-accent-line: rgba(79, 70, 229, 0.25);
+  --dc-accent-wash: rgba(79, 70, 229, 0.09);
+  --dc-accent-line: rgba(79, 70, 229, 0.24);
   user-select: none;
   -webkit-user-select: none;
   overflow: hidden;
@@ -97,36 +139,37 @@ body.dc-desktop svg {
   -webkit-user-drag: none;
 }
 
-/* WinUI 3 Fluent 2 深色 Mica 材质 */
+/* 桌面端深色外观 */
 body.dc-desktop[data-theme="dark"] {
   color-scheme: dark;
-  --dc-canvas-outer: #202020;
-  --dc-win-rail: rgba(24, 24, 24, 0.28);
-  --dc-win-layer: rgba(40, 40, 44, 0.56);
-  --dc-win-card: rgba(255, 255, 255, 0.055);
-  --dc-win-card-hover: rgba(255, 255, 255, 0.088);
-  --dc-win-control: rgba(255, 255, 255, 0.065);
-  --dc-win-control-hover: rgba(255, 255, 255, 0.1);
-  --dc-win-border: rgba(255, 255, 255, 0.075);
-  --dc-win-border-strong: rgba(255, 255, 255, 0.14);
-  --dc-paper: #202020;
-  --dc-surface: #2c2c2c;
-  --dc-surface-subtle: #252525;
-  --dc-wash: rgba(255, 255, 255, 0.055);
-  --dc-wash-hover: rgba(255, 255, 255, 0.095);
-  --dc-ink: #f3f3f3;
-  --dc-ink-secondary: #d4d4d4;
-  --dc-muted: #a3a3a3;
-  --dc-faint: #787878;
-  --dc-line: rgba(255, 255, 255, 0.08);
+  --dc-canvas-outer: #141519;
+  --dc-win-rail: rgba(20, 21, 25, 0.34);
+  --dc-win-layer: #181a20;
+  --dc-win-card: #1f222a;
+  --dc-win-card-hover: #262a34;
+  --dc-win-control: #23262f;
+  --dc-win-control-hover: #2c303b;
+  --dc-win-border: rgba(255, 255, 255, 0.085);
+  --dc-win-border-strong: rgba(255, 255, 255, 0.15);
+  --dc-paper: #141519;
+  --dc-surface: #1f222a;
+  --dc-surface-subtle: #191b22;
+  --dc-wash: rgba(255, 255, 255, 0.06);
+  --dc-wash-hover: rgba(255, 255, 255, 0.1);
+  --dc-ink: #f1f5f9;
+  --dc-ink-secondary: #cbd5e1;
+  --dc-muted: #94a3b8;
+  --dc-faint: #64748b;
+  --dc-line: rgba(255, 255, 255, 0.09);
   --dc-line-subtle: rgba(255, 255, 255, 0.055);
   --dc-line-strong: rgba(255, 255, 255, 0.16);
-  --dc-primary: #6366f1;
-  --dc-primary-hover: #7478f5;
+  --dc-primary: #f1f5f9;
+  --dc-primary-hover: #ffffff;
+  --dc-primary-ink: #0f172a;
   --dc-accent: #818cf8;
   --dc-accent-hover: #a5b4fc;
-  --dc-accent-wash: rgba(129, 140, 248, 0.16);
-  --dc-accent-line: rgba(129, 140, 248, 0.34);
+  --dc-accent-wash: rgba(129, 140, 248, 0.15);
+  --dc-accent-line: rgba(129, 140, 248, 0.32);
   --dc-ok: #4ade80;
   --dc-ok-wash: rgba(34, 197, 94, 0.14);
   --dc-ok-line: rgba(74, 222, 128, 0.3);
@@ -136,40 +179,138 @@ body.dc-desktop[data-theme="dark"] {
   --dc-danger: #fb7185;
   --dc-danger-wash: rgba(244, 63, 94, 0.15);
   --dc-danger-line: rgba(251, 113, 133, 0.32);
+  --dc-specular: rgba(255, 255, 255, 0.08);
 }
 
-/* WinUI 3 标准扁平微描边卡片（克制 1px 轮廓，无 Web 重黑雾阴影） */
+/* 桌面端微立体卡片与精工按钮材质 */
 .dc-win-card {
   background: var(--dc-win-card);
   border: 1px solid var(--dc-win-border);
-  border-radius: 6px;
+  border-radius: 11px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 1px 1px rgba(15, 23, 42, 0.025),
+    0 6px 18px -10px rgba(15, 23, 42, 0.08);
+}
+
+body.dc-desktop[data-theme="dark"] .dc-win-card {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 1px 2px rgba(0, 0, 0, 0.32),
+    0 10px 24px -12px rgba(0, 0, 0, 0.48);
 }
 
 .dc-win-btn {
   background: var(--dc-win-control);
-  border: 1px solid var(--dc-win-border);
-  border-bottom-color: var(--dc-win-border-strong);
-  border-radius: 5px;
+  border: 1px solid var(--dc-win-border-strong);
+  border-radius: 8px;
   color: var(--dc-ink);
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
 }
 .dc-win-btn:hover:not(:disabled) {
   background: var(--dc-win-control-hover);
 }
+.dc-win-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+body.dc-desktop[data-theme="dark"] .dc-win-btn {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 1px 2px rgba(0, 0, 0, 0.35);
+}
 
 .dc-win-btn-accent {
-  background: var(--dc-primary);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-bottom-color: rgba(0, 0, 0, 0.25);
-  border-radius: 5px;
+  background: linear-gradient(180deg, #232b40 0%, #131827 100%);
+  border: 1px solid #121726;
+  border-radius: 8px;
   color: #ffffff;
-  transition: background-color 0.12s ease, filter 0.12s ease;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 1px 2px rgba(15, 23, 42, 0.18),
+    0 4px 12px -4px rgba(15, 23, 42, 0.28);
+  transition: filter 0.14s ease, transform 0.12s ease, opacity 0.14s ease;
 }
 .dc-win-btn-accent:hover:not(:disabled) {
-  background: var(--dc-primary-hover);
+  filter: brightness(1.08);
 }
 .dc-win-btn-accent:active:not(:disabled) {
-  filter: brightness(0.95);
+  transform: scale(0.988);
+}
+
+body.dc-desktop[data-theme="dark"] .dc-win-btn-accent {
+  background: linear-gradient(180deg, #ffffff 0%, #e5eaf2 100%);
+  border-color: rgba(255, 255, 255, 0.85);
+  color: #0f172a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 2px 8px -2px rgba(0, 0, 0, 0.45);
+}
+
+/* Web 端精工主按钮与卡片阴影（明暗自适应） */
+.dc-btn-primary {
+  background: linear-gradient(180deg, #232b40 0%, #131827 100%);
+  border: 1px solid #121726;
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 1px 2px rgba(15, 23, 42, 0.18),
+    0 4px 10px -4px rgba(15, 23, 42, 0.24);
+}
+.dc-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+:root[data-theme="dark"] .dc-btn-primary,
+body.dc-desktop[data-theme="dark"] .dc-btn-primary {
+  background: linear-gradient(180deg, #ffffff 0%, #e5eaf2 100%);
+  border-color: rgba(255, 255, 255, 0.85);
+  color: #0f172a;
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 2px 8px -2px rgba(0, 0, 0, 0.45);
+}
+
+.dc-elevated-card {
+  background: var(--dc-surface);
+  border: 1px solid var(--dc-line);
+  border-radius: 14px;
+  box-shadow:
+    inset 0 1px 0 var(--dc-specular),
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 14px 36px -18px rgba(15, 23, 42, 0.12);
+}
+
+:root[data-theme="dark"] .dc-elevated-card {
+  box-shadow:
+    inset 0 1px 0 var(--dc-specular),
+    0 2px 6px rgba(0, 0, 0, 0.32),
+    0 18px 40px -18px rgba(0, 0, 0, 0.58);
+}
+
+/* 明暗自适应轻提示浮层 */
+.dc-toast {
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  color: var(--dc-ink);
+  backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 2px 6px -2px rgba(15, 23, 42, 0.06),
+    0 12px 28px -8px rgba(15, 23, 42, 0.16);
+}
+
+:root[data-theme="dark"] .dc-toast,
+body.dc-desktop[data-theme="dark"] .dc-toast {
+  background: rgba(38, 42, 52, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 14px 32px -8px rgba(0, 0, 0, 0.6);
 }
 
 @layer base {

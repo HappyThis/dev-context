@@ -1,6 +1,8 @@
 export type ConsoleScope = "admin" | "customer";
 
-export type AccessRole = "none" | "read" | "review" | "approve";
+export type AccessRole = "none" | "read" | "approve";
+
+export type KnowledgeCategory = "deployment" | "external" | "decisions" | "operations";
 
 export interface SessionAccount {
   id: string;
@@ -32,6 +34,26 @@ export interface AdminLibrary {
   remote: string;
   reviewers: string[];
   roles: Record<string, AccessRole>;
+  bytes: number;
+  limit: number;
+}
+
+export interface WriteGrant {
+  id: string;
+  project: string;
+  account_id: string;
+  account_email: string;
+  granted_by_id: string;
+  granted_by_email: string;
+  note: string;
+  created: string;
+  expires_at: string;
+}
+
+export interface WriteGrantMember {
+  id: string;
+  email: string;
+  access: AccessRole;
 }
 
 export interface ProjectSummary {
@@ -43,15 +65,32 @@ export interface ProjectSummary {
   can_approve: boolean;
   active_run: string | null;
   pending: number;
+  pending_events: number;
+  pending_sessions: number;
+  knowledge_bytes: number;
+  knowledge_limit: number;
+  active_grant: WriteGrant | null;
 }
 
 export interface KnowledgeFiles {
   head?: string;
   remote?: string;
   files: Record<string, string>;
+  bytes?: number;
+  limit?: number;
+  categories?: KnowledgeCategory[];
+  pending_events?: number;
+  pending_sessions?: number;
+  active_grant?: WriteGrant | null;
 }
 
-export type SuggestionAction = "add" | "delete" | "archive" | "modify";
+export interface KnowledgeRevision {
+  revision: string;
+  timestamp: number;
+  subject: string;
+}
+
+export type SuggestionAction = "add" | "modify" | "delete";
 
 export interface Suggestion {
   action: SuggestionAction;
@@ -60,7 +99,7 @@ export interface Suggestion {
   reason: string;
   non_code_context: string | null;
   markdown: string;
-  evidence_seq: number | null;
+  evidence_seq: number;
   quote: string;
 }
 
@@ -74,7 +113,6 @@ export type RunStatus =
   | "running"
   | "ready"
   | "approved"
-  | "completed"
   | "failed"
   | "incomplete"
   | "superseded";
@@ -82,13 +120,11 @@ export type RunStatus =
 export interface AnalysisRun {
   id: string;
   project: string;
-  kind: "analysis" | "chat";
+  kind: "analysis";
   status: RunStatus;
   baseline: string;
   start_seq: number;
   end_seq: number;
-  occurred_from: string | null;
-  occurred_to: string | null;
   report_summary: string | null;
   suggestions: Suggestion[] | null;
   decisions: ItemDecision[] | null;
@@ -102,24 +138,14 @@ export interface AnalysisRun {
 
 export interface RunListItem {
   id: string;
-  kind: "analysis" | "chat";
+  kind: "analysis";
   status: RunStatus;
   created: string;
-  occurred_from: string | null;
-  occurred_to: string | null;
   start_seq: number;
   end_seq: number;
   report_summary: string | null;
   items: number;
   published_head: string | null;
-}
-
-export interface ChatTurn {
-  id: string;
-  request: { path: string; message: string };
-  reply: { message: string } | null;
-  status: RunStatus;
-  has_report: boolean;
 }
 
 export interface GatewayRepoStat {

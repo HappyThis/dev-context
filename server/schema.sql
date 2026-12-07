@@ -17,6 +17,17 @@ CREATE TABLE IF NOT EXISTS runs(
 );
 CREATE TABLE IF NOT EXISTS run_events(seq bigserial PRIMARY KEY, run uuid NOT NULL REFERENCES runs, body jsonb NOT NULL, created timestamptz DEFAULT now() NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_project ON runs(project,created DESC);
-CREATE TABLE IF NOT EXISTS reviewers(project uuid REFERENCES projects, account uuid REFERENCES accounts, role text NOT NULL DEFAULT 'approve' CHECK (role IN ('none','review','approve')), PRIMARY KEY(project,account));
+CREATE TABLE IF NOT EXISTS reviewers(project uuid REFERENCES projects, account uuid REFERENCES accounts, role text NOT NULL DEFAULT 'approve' CHECK (role IN ('none','approve')), PRIMARY KEY(project,account));
+CREATE TABLE IF NOT EXISTS knowledge_write_grants(
+    id uuid PRIMARY KEY,
+    project uuid NOT NULL REFERENCES projects,
+    account uuid NOT NULL REFERENCES accounts,
+    granted_by uuid NOT NULL REFERENCES accounts,
+    note text NOT NULL DEFAULT '',
+    created timestamptz DEFAULT now() NOT NULL,
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS knowledge_write_grants_lookup ON knowledge_write_grants(project, account, expires_at DESC);
 CREATE TABLE IF NOT EXISTS device_codes(device_hash text PRIMARY KEY,user_code text UNIQUE NOT NULL,expires timestamptz NOT NULL,account uuid REFERENCES accounts);
 CREATE TABLE IF NOT EXISTS schema_migrations(version text PRIMARY KEY);

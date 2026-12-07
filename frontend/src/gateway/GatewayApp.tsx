@@ -1,16 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
   Check,
-  Cloud,
+  ChevronDown,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderGit2,
-  KeyRound,
-  Layers,
-  LayoutGrid,
   Loader2,
   LogOut,
   Minus,
@@ -61,15 +60,6 @@ function repoDisplay(remote: string): { name: string; hostPath: string } {
   return { name, hostPath: parts.join("/") };
 }
 
-function formatHost(backend?: string): string {
-  if (!backend) return "127.0.0.1";
-  try {
-    return new URL(backend).host;
-  } catch {
-    return backend.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-  }
-}
-
 function formatRelativeSync(unixSec: number): string {
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
   if (diff < 60) return "刚刚";
@@ -90,53 +80,75 @@ function readInitialTheme(): "light" | "dark" {
   } catch {
     // 忽略受限存储
   }
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return "light";
 }
 
-interface WinCaptionControlsProps {
+interface WindowChromeBarProps {
   isMac: boolean;
+  isDesktop: boolean;
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onMinimize: () => void;
   onMaximize: () => void;
   onHide: () => void;
+  left?: ReactNode;
+  right?: ReactNode;
+  bordered?: boolean;
 }
 
-// Win11 原生规范通顶窗口控制区（仅占右侧，无横贯标题栏、无重复 Logo）
-function WinCaptionControls({
+function WindowChromeBar({
   isMac,
+  isDesktop,
   theme,
   onToggleTheme,
   onMinimize,
   onMaximize,
   onHide,
-}: WinCaptionControlsProps) {
+  left,
+  right,
+  bordered = false,
+}: WindowChromeBarProps) {
   return (
-    <div className="flex h-[36px] shrink-0 items-stretch">
+    <header
+      className={`flex h-[38px] shrink-0 items-center ${
+        bordered
+          ? "border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface)]/75 backdrop-blur-md"
+          : ""
+      }`}
+    >
+      <div className={`flex items-center gap-2 ${isMac ? "pl-[78px]" : "pl-3.5"}`}>{left}</div>
+
       <div
         data-tauri-drag-region
         onDoubleClick={onMaximize}
-        className="flex-1"
+        className="h-full flex-1"
       />
-      <div className="flex items-center">
+
+      <div className="flex h-full items-center gap-1.5 pr-2.5">
+        {right}
+
         <button
           type="button"
           onClick={onToggleTheme}
-          aria-label={theme === "dark" ? "浅色外观" : "深色外观"}
-          title={theme === "dark" ? "浅色外观" : "深色外观"}
-          className="mr-0.5 inline-flex h-[28px] w-[30px] items-center justify-center rounded-[4px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
+          aria-label={theme === "dark" ? "切换浅色" : "切换深色"}
+          title={theme === "dark" ? "切换浅色" : "切换深色"}
+          className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[7px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
         >
-          {theme === "dark" ? <Sun className="h-[13px] w-[13px]" /> : <Moon className="h-[13px] w-[13px]" />}
+          {theme === "dark" ? (
+            <Sun className="h-[13.5px] w-[13.5px]" aria-hidden="true" />
+          ) : (
+            <Moon className="h-[13.5px] w-[13.5px]" aria-hidden="true" />
+          )}
         </button>
 
-        {!isMac && (
-          <div className="flex h-full items-stretch">
+        {isDesktop && !isMac && (
+          <div className="-mr-2.5 flex h-full items-stretch">
             <button
               type="button"
               aria-label="最小化"
               title="最小化"
               onClick={onMinimize}
-              className="inline-flex h-full w-[42px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
+              className="inline-flex h-full w-[38px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
             >
               <Minus className="h-[12px] w-[12px]" strokeWidth={1.6} aria-hidden="true" />
             </button>
@@ -145,7 +157,7 @@ function WinCaptionControls({
               aria-label="最大化"
               title="最大化"
               onClick={onMaximize}
-              className="inline-flex h-full w-[42px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
+              className="inline-flex h-full w-[38px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
             >
               <Square className="h-[10px] w-[10px]" strokeWidth={1.7} aria-hidden="true" />
             </button>
@@ -154,33 +166,37 @@ function WinCaptionControls({
               aria-label="隐藏到系统托盘"
               title="隐藏到系统托盘"
               onClick={onHide}
-              className="inline-flex h-full w-[44px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[#c42b1c] hover:text-white cursor-default"
+              className="inline-flex h-full w-[40px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[#c42b1c] hover:text-white cursor-default"
             >
               <X className="h-[12.5px] w-[12.5px]" strokeWidth={1.6} aria-hidden="true" />
             </button>
           </div>
         )}
       </div>
-    </div>
+    </header>
   );
 }
 
-interface WinMicaShellProps {
+interface DesktopShellProps {
   isDesktop: boolean;
+  isMac: boolean;
   theme: "light" | "dark";
   children: ReactNode;
 }
 
-// Windows 11 原生通顶 Mica 窗体（桌面端背景透明透出系统 Mica；浏览器预览呈现 720x480 原生窗体）
-function WinMicaShell({ isDesktop, theme, children }: WinMicaShellProps) {
+function DesktopShell({ isDesktop, isMac, theme, children }: DesktopShellProps) {
+  const ambientBg =
+    theme === "dark"
+      ? "radial-gradient(ellipse 70% 45% at 50% 0%, rgba(129,140,248,0.06), transparent 70%)"
+      : "radial-gradient(ellipse 70% 45% at 50% 0%, rgba(15,23,42,0.028), transparent 72%)";
+
   const surface = (
     <div
-      className={`flex overflow-hidden text-[var(--dc-ink)] ${
+      style={isMac || !isDesktop ? { backgroundImage: ambientBg } : undefined}
+      className={`flex flex-col overflow-hidden text-[var(--dc-ink)] ${
         isDesktop
-          ? "h-dvh w-screen bg-[var(--dc-win-rail)]"
-          : `h-[480px] w-[720px] max-w-full rounded-[8px] border border-[var(--dc-win-border-strong)] shadow-[0_24px_60px_-18px_rgba(0,0,0,0.28)] ${
-              theme === "dark" ? "bg-[#202020]" : "bg-[#f0f3f8]"
-            }`
+          ? `h-dvh w-screen ${isMac ? "bg-[var(--dc-paper)]" : "bg-[var(--dc-win-rail)]"}`
+          : `h-[480px] w-[720px] max-w-full rounded-[12px] border border-[var(--dc-win-border-strong)] bg-[var(--dc-paper)] shadow-[0_24px_60px_-18px_rgba(15,23,42,0.25)]`
       }`}
     >
       {children}
@@ -191,7 +207,7 @@ function WinMicaShell({ isDesktop, theme, children }: WinMicaShellProps) {
   return (
     <div
       className={`flex min-h-dvh w-full items-center justify-center p-6 ${
-        theme === "dark" ? "bg-[#111318]" : "bg-[#dce3ee]"
+        theme === "dark" ? "bg-[#0d0e12]" : "bg-[#e5e9f0]"
       }`}
     >
       {surface}
@@ -217,17 +233,20 @@ function GatewayInner() {
   const [authError, setAuthError] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [revealPassword, setRevealPassword] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
 
-  const [view, setView] = useState<"home" | "diag">("home");
+  const [view, setView] = useState<"repos" | "activity">("repos");
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
 
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const [updateMessage, setUpdateMessage] = useState("");
   const [updateBusy, setUpdateBusy] = useState(false);
+  const updateResetTimerRef = useRef<number | null>(null);
 
-  // 同步 WebView 透明 Mica 类、主题属性与系统 DWM Mica 材质
   useEffect(() => {
     document.body.classList.add("dc-desktop");
     if (isDesktop && !isMac) {
@@ -259,6 +278,24 @@ function GatewayInner() {
       document.body.removeAttribute("data-theme");
     };
   }, []);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAccountMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [accountMenuOpen]);
 
   const fetchStatus = useCallback(async () => {
     try {
@@ -337,7 +374,7 @@ function GatewayInner() {
       await native.invoke("reopen_authorization");
       setAuthError("");
     } catch {
-      setAuthError("无法打开默认浏览器，可改用邮箱登录。");
+      setAuthError("无法打开默认浏览器，可切换账号密码登录。");
     }
   }
 
@@ -359,6 +396,7 @@ function GatewayInner() {
       }
       setEmail("");
       setPassword("");
+      setRevealPassword(false);
       await fetchStatus();
     } catch {
       setAuthError("登录失败，请核对邮箱与密码。");
@@ -378,7 +416,7 @@ function GatewayInner() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
       }
       setLogoutOpen(false);
-      setView("home");
+      setView("repos");
       if (location.hash) history.replaceState(null, "", location.pathname);
       await fetchStatus();
       notify("已退出当前账号", "success");
@@ -402,20 +440,50 @@ function GatewayInner() {
     window.open(workspaceUrl, "_blank", "noopener,noreferrer");
   }
 
+  useEffect(() => {
+    return () => {
+      if (updateResetTimerRef.current !== null) {
+        window.clearTimeout(updateResetTimerRef.current);
+      }
+    };
+  }, []);
+
   async function handleUpdateClick() {
     if (!native || updateBusy) return;
+    if (updateResetTimerRef.current !== null) {
+      window.clearTimeout(updateResetTimerRef.current);
+      updateResetTimerRef.current = null;
+    }
     setUpdateBusy(true);
     try {
       if (updateVersion) {
+        setUpdateMessage("正在更新…");
         await native.invoke("install_update", { version: updateVersion });
       } else {
+        setUpdateMessage("检查中…");
         const found = await native.invoke<string | null>("check_update");
-        setUpdateVersion(found);
-        setUpdateMessage(found ? `新版本 ${found}` : "已是最新");
+        if (found) {
+          setUpdateVersion(found);
+          setUpdateMessage(`更新至 ${found}`);
+          notify(`发现新版本 ${found}`, "success");
+        } else {
+          setUpdateVersion(null);
+          setUpdateMessage("已是最新");
+          notify("当前已是最新版本", "success");
+          updateResetTimerRef.current = window.setTimeout(() => {
+            setUpdateMessage("");
+            updateResetTimerRef.current = null;
+          }, 2500);
+        }
       }
     } catch {
-      setUpdateMessage("暂无更新");
       setUpdateVersion(null);
+      setUpdateMessage("暂无更新");
+      notify("暂未发现可用更新");
+      updateResetTimerRef.current = window.setTimeout(() => {
+        setUpdateMessage("");
+        updateResetTimerRef.current = null;
+      }, 2500);
     } finally {
       setUpdateBusy(false);
     }
@@ -434,19 +502,21 @@ function GatewayInner() {
 
   const hasIssue = offlineError || Boolean(status?.backend_unavailable) || (status?.queued ?? 0) > 0;
   const issueBanner = offlineError
-    ? "本机服务未响应，正在重连…"
+    ? "本地后台服务未响应，正在尝试重连…"
     : status?.backend_unavailable
-      ? `云端暂不可达，已暂存 ${status.queued} 条`
+      ? `云端服务暂不可达，已本地暂存 ${status.queued} 条记录`
       : status && status.queued > 0
-        ? `同步中：剩余 ${status.queued} 条`
+        ? `正在同步，队列剩余 ${status.queued} 条`
         : "";
 
+  const backendDisplay = status?.backend || "默认本地服务";
   const workspaceUrl = status?.backend
     ? `${status.backend.replace(/\/$/, "")}/user/`
     : "http://127.0.0.1:17865/user/";
 
-  const captionProps: WinCaptionControlsProps = {
+  const chromeProps = {
     isMac,
+    isDesktop,
     theme,
     onToggleTheme: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
     onMinimize: () => native && void native.invoke("minimize_window"),
@@ -457,252 +527,291 @@ function GatewayInner() {
   // 启动态
   if (!status && !offlineError) {
     return (
-      <WinMicaShell isDesktop={isDesktop} theme={theme}>
-        <div className="flex flex-1 flex-col">
-          <WinCaptionControls {...captionProps} />
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-[var(--dc-muted)]">
-            <BrandMark size="md" />
-            <div role="status" className="inline-flex items-center gap-2 text-[12.5px]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--dc-accent)]" aria-hidden="true" />
-              <span>正在启动…</span>
-            </div>
+      <DesktopShell isDesktop={isDesktop} isMac={isMac} theme={theme}>
+        <WindowChromeBar {...chromeProps} />
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 text-[var(--dc-muted)]">
+          <BrandMark size="md" className="h-[36px] w-[36px] rounded-[10px]" />
+          <div role="status" className="inline-flex items-center gap-2 text-[12.5px]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--dc-accent)]" aria-hidden="true" />
+            <span>正在启动本地服务…</span>
           </div>
         </div>
-      </WinMicaShell>
+      </DesktopShell>
     );
   }
 
-  // 未登录态：极简 WinUI 3 通顶连接页（零废话宣传文案）
+  // 未登录态：固定顶部视觉锚点，切换授权/密码方式时 Logo 与标题零跳动
   if (!status?.email) {
     return (
-      <WinMicaShell isDesktop={isDesktop} theme={theme}>
-        <div className="flex flex-1 flex-col">
-          {/* 单一融合顶栏：仅右上角窗口控件，左上角唯一品牌标 */}
-          <div className="flex h-[36px] shrink-0 items-stretch">
-            <div
-              data-tauri-drag-region
-              onDoubleClick={captionProps.onMaximize}
-              className={`flex items-center gap-2 ${isMac ? "pl-[74px]" : "pl-3.5"}`}
-            >
-              <BrandMark size="sm" />
-              <span data-tauri-drag-region className="text-[12.5px] font-semibold text-[var(--dc-ink)]">
+      <DesktopShell isDesktop={isDesktop} isMac={isMac} theme={theme}>
+        <WindowChromeBar {...chromeProps} />
+
+        <main className="flex flex-1 flex-col items-center px-6 pt-[42px] pb-4">
+          <div className="w-full max-w-[356px]">
+            <div className="mb-5 flex flex-col items-center text-center">
+              <BrandMark size="md" className="h-[38px] w-[38px] rounded-[10.5px]" />
+              <h1
+                id="welcome-name"
+                className="mt-3 text-[18px] font-semibold tracking-[-0.025em] text-[var(--dc-ink)]"
+              >
                 DevContext
-              </span>
+              </h1>
             </div>
-            <div className="flex-1">
-              <WinCaptionControls {...captionProps} />
-            </div>
-          </div>
 
-          <main className="flex flex-1 flex-col items-center justify-center px-6 pb-8">
-            <div className="w-full max-w-[336px]">
-              <div className="mb-5 flex flex-col items-center">
-                <BrandMark size="lg" />
-                <h1 id="welcome-name" className="mt-3 text-[18px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">
-                  DevContext
-                </h1>
-              </div>
-
-              <section aria-labelledby="welcome-name" className="dc-win-card overflow-hidden">
-                {!passwordMode && !pairing && (
-                  <div className="p-4">
-                    <button
-                      id="pair"
-                      type="button"
-                      disabled={pairingBusy}
-                      onClick={() => void startPairing()}
-                      className="dc-win-btn-accent inline-flex h-[34px] w-full items-center justify-center gap-2 px-4 text-[13px] font-medium disabled:opacity-60 cursor-pointer"
-                    >
-                      {pairingBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                      <span>{pairingBusy ? "正在申请授权…" : "连接客户工作台"}</span>
-                    </button>
-                  </div>
-                )}
-
-                {!passwordMode && pairing && (
-                  <div className="dc-animate-in space-y-3 p-4">
-                    <button
-                      type="button"
-                      onClick={() => void copyText(pairing.code, setCodeCopied, "已复制设备码")}
-                      title="复制设备码"
-                      className="flex w-full items-center justify-between rounded-[5px] border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] px-3.5 py-2.5 transition-colors cursor-pointer"
-                    >
-                      <output
-                        id="device-code"
-                        aria-label="设备码"
-                        className="dc-selectable font-mono text-[19px] font-semibold tracking-[0.18em] text-[var(--dc-ink)]"
-                      >
-                        {pairing.code}
-                      </output>
-                      <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--dc-accent)]">
-                        {codeCopied ? <Check className="h-3.5 w-3.5 text-[var(--dc-ok)]" /> : <Copy className="h-3.5 w-3.5" />}
-                        <span>{codeCopied ? "已复制" : "复制"}</span>
-                      </span>
-                    </button>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      {isDesktop ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleReopen()}
-                          className="dc-win-btn-accent inline-flex h-[32px] items-center justify-center px-3 text-[12.5px] font-medium cursor-pointer"
-                        >
-                          打开浏览器确认
-                        </button>
-                      ) : (
-                        <a
-                          id="web-confirm"
-                          href={pairing.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="dc-win-btn-accent inline-flex h-[32px] items-center justify-center gap-1 px-3 text-[12.5px] font-medium no-underline"
-                        >
-                          <span>去浏览器确认</span>
-                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                        </a>
-                      )}
-                      <button
-                        id="renew"
-                        type="button"
-                        disabled={pairingBusy}
-                        onClick={() => void startPairing()}
-                        className="dc-win-btn inline-flex h-[32px] items-center justify-center gap-1.5 px-3 text-[12.5px] font-medium disabled:opacity-50 cursor-pointer"
-                      >
-                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                        <span>重新获取</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {passwordMode && (
-                  <form id="credentials" onSubmit={handleCredentialLogin} className="dc-animate-in space-y-2.5 p-4">
-                    <label className="block text-[12px] text-[var(--dc-muted)]">
-                      邮箱
-                      <input
-                        name="email"
-                        type="email"
-                        autoFocus
-                        autoComplete="username"
-                        required
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder="name@company.com"
-                        className="mt-1 h-[32px] w-full rounded-[4px] border border-[var(--dc-win-border-strong)] bg-[var(--dc-surface)] px-2.5 text-[13px] text-[var(--dc-ink)] focus:border-[var(--dc-accent)]"
-                      />
-                    </label>
-                    <label className="block text-[12px] text-[var(--dc-muted)]">
-                      密码
-                      <input
-                        name="password"
-                        type="password"
-                        autoComplete="current-password"
-                        required
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        className="mt-1 h-[32px] w-full rounded-[4px] border border-[var(--dc-win-border-strong)] bg-[var(--dc-surface)] px-2.5 text-[13px] text-[var(--dc-ink)] focus:border-[var(--dc-accent)]"
-                      />
-                    </label>
-                    <button
-                      type="submit"
-                      disabled={loginBusy}
-                      className="dc-win-btn-accent mt-1 inline-flex h-[34px] w-full items-center justify-center gap-1.5 text-[13px] font-medium disabled:opacity-60 cursor-pointer"
-                    >
-                      {loginBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                      <span>{loginBusy ? "登录中…" : "登录"}</span>
-                    </button>
-                  </form>
-                )}
-
-                {authError && (
-                  <div
-                    id="auth-error"
-                    role="alert"
-                    className="border-t border-[var(--dc-danger-line)] bg-[var(--dc-danger-wash)] px-4 py-2 text-[12px] text-[var(--dc-danger)]"
-                  >
-                    {authError}
-                  </div>
-                )}
-
+            <section aria-labelledby="welcome-name" className="dc-win-card overflow-hidden p-4">
+              <div
+                role="tablist"
+                aria-label="登录方式"
+                className="mb-4 grid grid-cols-2 rounded-[8px] bg-[var(--dc-wash)] p-[3px] text-[12px]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!passwordMode}
+                  onClick={() => {
+                    setPasswordMode(false);
+                    setAuthError("");
+                  }}
+                  className={`h-[28px] rounded-[6px] font-medium transition-all cursor-pointer ${
+                    !passwordMode
+                      ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08),inset_0_1px_0_var(--dc-specular)]"
+                      : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
+                  }`}
+                >
+                  工作台授权
+                </button>
                 <button
                   id="method"
                   type="button"
-                  aria-expanded={passwordMode}
+                  role="tab"
+                  aria-selected={passwordMode}
                   onClick={() => {
-                    setPasswordMode((v) => !v);
+                    setPasswordMode(true);
                     setAuthError("");
                   }}
-                  className="flex w-full items-center justify-center gap-1.5 border-t border-[var(--dc-win-border)] px-4 py-2.5 text-[12px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
+                  className={`h-[28px] rounded-[6px] font-medium transition-all cursor-pointer ${
+                    passwordMode
+                      ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08),inset_0_1px_0_var(--dc-specular)]"
+                      : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
+                  }`}
                 >
-                  <KeyRound className="h-3 w-3" aria-hidden="true" />
-                  <span>{passwordMode ? "使用浏览器授权" : "使用邮箱和密码"}</span>
+                  账号密码
                 </button>
-              </section>
-            </div>
-          </main>
+              </div>
 
-          <footer className="flex h-[28px] shrink-0 items-center justify-between px-4 text-[11px] text-[var(--dc-faint)]">
-            <span className="inline-flex items-center gap-1.5">
-              <span className={`h-1.5 w-1.5 rounded-full ${offlineError ? "bg-amber-500" : "bg-emerald-500"}`} />
-              {offlineError ? "服务重连中" : "v0.1.0"}
-            </span>
-            {isDesktop && (
-              <button
-                type="button"
-                disabled={updateBusy}
-                onClick={() => void handleUpdateClick()}
-                className="rounded-[4px] px-1.5 py-0.5 text-[11px] text-[var(--dc-muted)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] disabled:opacity-50 cursor-default"
-              >
-                {updateMessage || (updateVersion ? "更新并重启" : "检查更新")}
-              </button>
-            )}
-          </footer>
-        </div>
-      </WinMicaShell>
+              {!passwordMode && !pairing && (
+                <div className="space-y-3.5">
+                  <p className="text-[12px] leading-relaxed text-[var(--dc-muted)]">
+                    在浏览器中确认本机设备码，无需在本机输入密码。
+                  </p>
+                  <button
+                    id="pair"
+                    type="button"
+                    disabled={pairingBusy}
+                    onClick={() => void startPairing()}
+                    className="dc-win-btn-accent inline-flex h-[36px] w-full items-center justify-center gap-2 px-4 text-[13px] font-medium disabled:opacity-60 cursor-pointer"
+                  >
+                    {pairingBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                    <span>{pairingBusy ? "正在生成设备码…" : "前往工作台授权"}</span>
+                  </button>
+                </div>
+              )}
+
+              {!passwordMode && pairing && (
+                <div className="dc-animate-in space-y-3">
+                  <div className="flex items-center justify-between text-[11.5px] text-[var(--dc-muted)]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--dc-accent)]" />
+                      等待浏览器确认
+                    </span>
+                    <span>10 分钟内有效</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void copyText(pairing.code, setCodeCopied, "已复制设备码")}
+                    title="点击复制设备码"
+                    className="flex w-full items-center justify-between rounded-[8px] border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] px-3.5 py-2.5 transition-colors cursor-pointer"
+                  >
+                    <output
+                      id="device-code"
+                      aria-label="设备码"
+                      className="dc-selectable font-mono text-[18px] font-semibold tracking-[0.18em] text-[var(--dc-ink)]"
+                    >
+                      {pairing.code}
+                    </output>
+                    <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--dc-accent)]">
+                      {codeCopied ? (
+                        <Check className="h-3.5 w-3.5 text-[var(--dc-ok)]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{codeCopied ? "已复制" : "复制"}</span>
+                    </span>
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    {isDesktop ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleReopen()}
+                        className="dc-win-btn-accent inline-flex h-[32px] items-center justify-center px-3 text-[12.5px] font-medium cursor-pointer"
+                      >
+                        打开浏览器
+                      </button>
+                    ) : (
+                      <a
+                        id="web-confirm"
+                        href={pairing.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="dc-win-btn-accent inline-flex h-[32px] items-center justify-center gap-1 px-3 text-[12.5px] font-medium no-underline"
+                      >
+                        <span>去浏览器确认</span>
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
+                    )}
+                    <button
+                      id="renew"
+                      type="button"
+                      disabled={pairingBusy}
+                      onClick={() => void startPairing()}
+                      className="dc-win-btn inline-flex h-[32px] items-center justify-center gap-1.5 px-3 text-[12.5px] font-medium disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      <span>刷新设备码</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {passwordMode && (
+                <form id="credentials" onSubmit={handleCredentialLogin} className="dc-animate-in space-y-3">
+                  <div>
+                    <label htmlFor="gw-email" className="block text-[12px] font-medium text-[var(--dc-ink-secondary)]">
+                      邮箱
+                    </label>
+                    <input
+                      id="gw-email"
+                      name="email"
+                      type="email"
+                      autoFocus
+                      autoComplete="username"
+                      required
+                      value={email}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        setAuthError("");
+                      }}
+                      placeholder="name@company.com"
+                      className="mt-1 h-[34px] w-full rounded-[7px] border border-[var(--dc-win-border-strong)] bg-[var(--dc-surface)] px-2.5 text-[13px] text-[var(--dc-ink)] shadow-[inset_0_1px_2px_rgba(15,23,42,0.03)] transition-all placeholder:text-[var(--dc-faint)] focus:border-[var(--dc-primary)] focus:shadow-[0_0_0_3px_rgba(18,23,38,0.08)]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="gw-password" className="block text-[12px] font-medium text-[var(--dc-ink-secondary)]">
+                      密码
+                    </label>
+                    <div className="relative mt-1">
+                      <input
+                        id="gw-password"
+                        name="password"
+                        type={revealPassword ? "text" : "password"}
+                        autoComplete="current-password"
+                        required
+                        placeholder="请输入密码"
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          setAuthError("");
+                        }}
+                        className="h-[34px] w-full rounded-[7px] border border-[var(--dc-win-border-strong)] bg-[var(--dc-surface)] pl-2.5 pr-9 text-[13px] text-[var(--dc-ink)] shadow-[inset_0_1px_2px_rgba(15,23,42,0.03)] transition-all placeholder:text-[var(--dc-faint)] focus:border-[var(--dc-primary)] focus:shadow-[0_0_0_3px_rgba(18,23,38,0.08)]"
+                      />
+                      <button
+                        type="button"
+                        aria-label={revealPassword ? "隐藏密码" : "显示密码"}
+                        onClick={() => setRevealPassword((v) => !v)}
+                        className="absolute right-1 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[5px] text-[var(--dc-muted)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
+                      >
+                        {revealPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loginBusy}
+                    className="dc-win-btn-accent inline-flex h-[36px] w-full items-center justify-center gap-1.5 text-[13px] font-medium disabled:opacity-60 cursor-pointer"
+                  >
+                    {loginBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                    <span>{loginBusy ? "登录中…" : "登录"}</span>
+                  </button>
+                </form>
+              )}
+
+              {authError && (
+                <div
+                  id="auth-error"
+                  role="alert"
+                  className="mt-3 rounded-[7px] border border-[var(--dc-danger-line)] bg-[var(--dc-danger-wash)] px-3 py-2 text-[12px] text-[var(--dc-danger)]"
+                >
+                  {authError}
+                </div>
+              )}
+            </section>
+          </div>
+        </main>
+
+        <footer className="flex h-[32px] shrink-0 items-center justify-between border-t border-[var(--dc-line-subtle)] px-4 text-[11px] text-[var(--dc-faint)]">
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <span
+              className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                offlineError || status?.backend_unavailable ? "bg-amber-500" : "bg-emerald-500"
+              }`}
+            />
+            <span>{offlineError ? "本地服务重连中" : "v0.1.0"}</span>
+          </span>
+          {isDesktop && (
+            <button
+              type="button"
+              disabled={updateBusy}
+              onClick={() => void handleUpdateClick()}
+              className="rounded-[4px] px-1.5 py-0.5 text-[11px] text-[var(--dc-muted)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] disabled:opacity-50 cursor-pointer"
+            >
+              {updateMessage || (updateVersion ? "更新并重启" : "检查更新")}
+            </button>
+          )}
+        </footer>
+      </DesktopShell>
     );
   }
 
-  // 已登录态：纯正 Windows 11 通顶 Mica 原生设置应用（左侧真 Mica 通顶直达第 0 像素，右侧 Fluent 2 扁平层板）
-  const hostShort = formatHost(status.backend);
-  const backendDisplay = status.backend || "默认本地服务";
-
+  // 已登录态：极简原生 macOS 左右分栏结构（左浅灰导航与账号，右纯白主工作区）
   return (
-    <WinMicaShell isDesktop={isDesktop} theme={theme}>
-      {/* 左侧真 Mica 导航栏（从窗口最顶边第 0 像素直通底部，全局唯一品牌标） */}
-      <aside className="flex w-[204px] shrink-0 flex-col justify-between">
-        <div>
-          {/* 通顶拖动品牌区 */}
+    <DesktopShell isDesktop={isDesktop} isMac={isMac} theme={theme}>
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* 左侧栏：顶部留白给交通灯（零多余 DevContext），上方导航，底部独立账号菜单 */}
+        <aside className="flex w-[228px] shrink-0 flex-col border-r border-[var(--dc-line-subtle)] bg-[var(--dc-paper)]">
           <div
             data-tauri-drag-region
-            onDoubleClick={captionProps.onMaximize}
-            className={`flex h-[48px] items-center gap-2.5 px-3.5 ${isMac ? "pt-6" : ""}`}
-          >
-            <BrandMark size="sm" />
-            <span data-tauri-drag-region className="truncate text-[13px] font-semibold text-[var(--dc-ink)]">
-              DevContext
-            </span>
-          </div>
+            onDoubleClick={chromeProps.onMaximize}
+            className="h-[38px] shrink-0"
+          />
 
-          {/* Win11 NavigationView 侧边指示条导航 */}
-          <nav aria-label="主导航" className="mt-1 space-y-0.5 px-2">
+          <nav aria-label="主导航" className="space-y-1 px-2.5 pt-1">
             <button
               type="button"
-              onClick={() => setView("home")}
-              className={`relative flex h-[34px] w-full items-center justify-between rounded-[5px] px-2.5 text-[13px] transition-colors cursor-default ${
-                view === "home"
-                  ? "bg-[var(--dc-wash-hover)] font-medium text-[var(--dc-ink)]"
-                  : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)]"
+              onClick={() => setView("repos")}
+              className={`flex h-[34px] w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-all cursor-pointer ${
+                view === "repos"
+                  ? "bg-[var(--dc-surface)] font-medium text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.06),inset_0_1px_0_var(--dc-specular)]"
+                  : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)]"
               }`}
             >
-              {view === "home" && (
-                <span className="absolute left-0 top-1/2 h-[16px] w-[3px] -translate-y-1/2 rounded-full bg-[var(--dc-accent)]" />
-              )}
               <span className="inline-flex items-center gap-2.5">
-                <LayoutGrid className="h-[15px] w-[15px] opacity-85" aria-hidden="true" />
-                <span>概览</span>
+                <FolderGit2 className="h-[15px] w-[15px] opacity-80" aria-hidden="true" />
+                <span>同步仓库</span>
               </span>
               {status.repositories.length > 0 && (
-                <span className="font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
+                <span className="text-[11px] tabular-nums text-[var(--dc-muted)]">
                   {status.repositories.length}
                 </span>
               )}
@@ -710,169 +819,201 @@ function GatewayInner() {
 
             <button
               type="button"
-              onClick={() => setView("diag")}
-              className={`relative flex h-[34px] w-full items-center justify-between rounded-[5px] px-2.5 text-[13px] transition-colors cursor-default ${
-                view === "diag"
-                  ? "bg-[var(--dc-wash-hover)] font-medium text-[var(--dc-ink)]"
-                  : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)]"
+              onClick={() => setView("activity")}
+              className={`flex h-[34px] w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-all cursor-pointer ${
+                view === "activity"
+                  ? "bg-[var(--dc-surface)] font-medium text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.06),inset_0_1px_0_var(--dc-specular)]"
+                  : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)]"
               }`}
             >
-              {view === "diag" && (
-                <span className="absolute left-0 top-1/2 h-[16px] w-[3px] -translate-y-1/2 rounded-full bg-[var(--dc-accent)]" />
-              )}
               <span className="inline-flex items-center gap-2.5">
-                <Activity className="h-[15px] w-[15px] opacity-85" aria-hidden="true" />
-                <span>连接诊断</span>
+                <Activity className="h-[15px] w-[15px] opacity-80" aria-hidden="true" />
+                <span>运行状态</span>
               </span>
-              {hasIssue && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />}
+              {hasIssue && <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />}
             </button>
           </nav>
-        </div>
 
-        {/* 底部版本 + 简洁账号行 */}
-        <div className="space-y-1.5 p-2.5">
-          {isDesktop && (
-            <div className="flex items-center justify-between px-1.5 text-[11px] text-[var(--dc-faint)]">
-              <span>v0.1.0</span>
-              <button
-                type="button"
-                disabled={updateBusy}
-                onClick={() => void handleUpdateClick()}
-                className="rounded-[4px] px-1.5 py-0.5 text-[11px] text-[var(--dc-muted)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] disabled:opacity-50 cursor-default"
-              >
-                {updateMessage || (updateVersion ? "更新并重启" : "检查更新")}
-              </button>
-            </div>
-          )}
+          <div className="flex-1" />
 
-          <div className="dc-win-card flex items-center justify-between gap-1.5 px-2.5 py-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <div className="relative shrink-0">
-                <span
-                  className="flex h-[26px] w-[26px] items-center justify-center rounded-full text-[11.5px] font-semibold text-white"
-                  style={{ background: "linear-gradient(135deg, #6366f1 0%, #3b82f6 100%)" }}
-                >
-                  {emailInitial(status.email)}
-                </span>
-                <span
-                  className={`absolute -bottom-0.5 -right-0.5 h-[8px] w-[8px] rounded-full border-[1.5px] border-[var(--dc-surface)] ${
-                    hasIssue ? "bg-amber-500" : "bg-emerald-500"
-                  }`}
-                />
-              </div>
-              <span id="state" title={status.email} className="truncate text-[12px] font-medium text-[var(--dc-ink)]">
-                {status.email}
-              </span>
-            </div>
+          {/* 底部独立账号区 */}
+          <div ref={accountMenuRef} className="relative border-t border-[var(--dc-line-subtle)] p-2.5">
             <button
               type="button"
-              aria-label="退出登录"
-              title="退出登录"
-              onClick={() => setLogoutOpen(true)}
-              className="inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[4px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
+              aria-haspopup="menu"
+              aria-expanded={accountMenuOpen}
+              onClick={() => setAccountMenuOpen((v) => !v)}
+              className="group flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--dc-wash)] cursor-pointer"
             >
-              <LogOut className="h-[13px] w-[13px]" aria-hidden="true" />
+              <span
+                className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[6px] text-[11px] font-semibold text-white"
+                style={{
+                  background: "linear-gradient(180deg, #272f45 0%, #121726 100%)",
+                  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.2)",
+                }}
+              >
+                {emailInitial(status.email)}
+              </span>
+              <span
+                id="state"
+                title={status.email}
+                className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--dc-ink)]"
+              >
+                {status.email}
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 shrink-0 text-[var(--dc-faint)] transition-transform duration-150 group-hover:text-[var(--dc-muted)] ${
+                  accountMenuOpen ? "rotate-180" : ""
+                }`}
+                aria-hidden="true"
+              />
             </button>
-          </div>
-        </div>
-      </aside>
 
-      {/* 右侧主区域：顶部窗口控制条 + WinUI 3 圆角内容层板（无多余重复标题栏、无 Web 重投影） */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <WinCaptionControls {...captionProps} />
-
-        <main className="flex min-h-0 flex-1 flex-col overflow-y-auto rounded-tl-[8px] border-l border-t border-[var(--dc-win-border)] bg-[var(--dc-win-layer)] px-5 py-4">
-          {view === "home" ? (
-            <div className="space-y-4">
-              {/* 顶部紧凑操作行（直截了当，无营销口号废话） */}
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">概览</h1>
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                      hasIssue
-                        ? "bg-[var(--dc-warning-wash)] text-[var(--dc-warning)]"
-                        : "bg-[var(--dc-ok-wash)] text-[var(--dc-ok)]"
-                    }`}
-                  >
-                    <span className={`h-1.5 w-1.5 rounded-full ${hasIssue ? "bg-amber-500" : "bg-emerald-500"}`} />
-                    {hasIssue ? "重连中" : "运行中"}
-                  </span>
-                </div>
-
+            {accountMenuOpen && (
+              <div
+                role="menu"
+                className="dc-animate-in absolute bottom-full left-2.5 right-2.5 z-30 mb-1.5 overflow-hidden rounded-[10px] border border-[var(--dc-win-border-strong)] bg-[var(--dc-surface)] p-1 shadow-[0_12px_28px_-8px_rgba(15,23,42,0.22)]"
+              >
                 <button
                   type="button"
-                  onClick={() => void handleOpenWorkspace(workspaceUrl)}
-                  className="dc-win-btn-accent inline-flex h-[32px] shrink-0 items-center gap-1.5 px-3.5 text-[12.5px] font-medium cursor-pointer"
+                  role="menuitem"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    void handleOpenWorkspace(workspaceUrl);
+                  }}
+                  className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] font-medium text-[var(--dc-ink)] transition-colors hover:bg-[var(--dc-wash)] cursor-pointer"
                 >
                   <span>打开工作台</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  <ArrowUpRight className="h-3.5 w-3.5 text-[var(--dc-muted)]" aria-hidden="true" />
+                </button>
+                {isDesktop && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={updateBusy}
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      void handleUpdateClick();
+                    }}
+                    className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] text-[var(--dc-ink-secondary)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <span>{updateMessage || (updateVersion ? "更新并重启" : "检查更新")}</span>
+                    <span className="font-mono text-[10.5px] text-[var(--dc-faint)]">v0.1.0</span>
+                  </button>
+                )}
+                <div className="my-1 h-px bg-[var(--dc-line-subtle)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    setLogoutOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-[12px] text-[var(--dc-danger)] transition-colors hover:bg-[var(--dc-danger-wash)] cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>退出登录</span>
                 </button>
               </div>
+            )}
+          </div>
+        </aside>
 
-              {issueBanner && (
-                <div
-                  role="status"
-                  className="flex items-center gap-2 rounded-[6px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)] px-3 py-2 text-[12px] text-[var(--dc-warning)]"
-                >
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>{issueBanner}</span>
+        {/* 右侧主工作区：纯白清爽画布 */}
+        <div className="flex min-w-0 flex-1 flex-col bg-[var(--dc-surface)]">
+          <header className="flex h-[48px] shrink-0 items-center border-b border-[var(--dc-line-subtle)] pl-5 pr-3">
+            <div className="flex items-center gap-2">
+              <h1 className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--dc-ink)]">
+                {view === "repos" ? "同步仓库" : "运行状态"}
+              </h1>
+              {view === "repos" && status.repositories.length > 0 && (
+                <span className="rounded-full bg-[var(--dc-wash)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--dc-muted)]">
+                  {status.repositories.length}
+                </span>
+              )}
+            </div>
+
+            <div
+              data-tauri-drag-region
+              onDoubleClick={chromeProps.onMaximize}
+              className="h-full flex-1"
+            />
+
+            <div className="flex h-full items-center gap-1">
+              <button
+                type="button"
+                onClick={chromeProps.onToggleTheme}
+                aria-label={theme === "dark" ? "切换浅色" : "切换深色"}
+                title={theme === "dark" ? "切换浅色" : "切换深色"}
+                className="inline-flex h-[28px] w-[28px] items-center justify-center rounded-[7px] text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
+              >
+                {theme === "dark" ? (
+                  <Sun className="h-[14px] w-[14px]" aria-hidden="true" />
+                ) : (
+                  <Moon className="h-[14px] w-[14px]" aria-hidden="true" />
+                )}
+              </button>
+
+              {isDesktop && !isMac && (
+                <div className="-mr-3 flex h-full items-stretch">
+                  <button
+                    type="button"
+                    aria-label="最小化"
+                    title="最小化"
+                    onClick={chromeProps.onMinimize}
+                    className="inline-flex h-full w-[38px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
+                  >
+                    <Minus className="h-[12px] w-[12px]" strokeWidth={1.6} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="最大化"
+                    title="最大化"
+                    onClick={chromeProps.onMaximize}
+                    className="inline-flex h-full w-[38px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash-hover)] hover:text-[var(--dc-ink)] cursor-default"
+                  >
+                    <Square className="h-[10px] w-[10px]" strokeWidth={1.7} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="隐藏到系统托盘"
+                    title="隐藏到系统托盘"
+                    onClick={chromeProps.onHide}
+                    className="inline-flex h-full w-[40px] items-center justify-center text-[var(--dc-muted)] transition-colors hover:bg-[#c42b1c] hover:text-white cursor-default"
+                  >
+                    <X className="h-[12.5px] w-[12.5px]" strokeWidth={1.6} aria-hidden="true" />
+                  </button>
                 </div>
               )}
+            </div>
+          </header>
 
-              {/* 两格紧凑原生状态条 */}
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="dc-win-card flex items-center gap-3 px-3.5 py-2.5">
-                  <Cloud
-                    className={`h-[16px] w-[16px] shrink-0 ${
-                      offlineError || status.backend_unavailable ? "text-[var(--dc-warning)]" : "text-[var(--dc-ok)]"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-[var(--dc-muted)]">云端</div>
-                    <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--dc-ink)]">
-                      <span>{offlineError || status.backend_unavailable ? "断开" : "已连接"}</span>
-                      <span className="truncate font-mono text-[11px] font-normal text-[var(--dc-faint)]">
-                        {hostShort}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="dc-win-card flex items-center gap-3 px-3.5 py-2.5">
-                  <Layers className="h-[16px] w-[16px] shrink-0 text-[var(--dc-accent)]" aria-hidden="true" />
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-[var(--dc-muted)]">同步队列</div>
-                    <div className="text-[12.5px] font-medium tabular-nums text-[var(--dc-ink)]">
-                      {status.queued > 0 ? `${status.queued} 条待传` : "已全部同步"}
-                    </div>
-                  </div>
-                </div>
+          <main className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-5">
+            {issueBanner && (
+              <div
+                role="status"
+                className="flex shrink-0 items-center gap-2 rounded-[9px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)] px-3.5 py-2 text-[12px] text-[var(--dc-warning)]"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{issueBanner}</span>
               </div>
+            )}
 
-              {/* 同步项目列表（WinUI 3 分组列表，空态极简一行） */}
-              <section aria-label="同步项目" className="space-y-1.5">
-                <div className="flex items-center justify-between px-0.5 text-[12px] font-medium text-[var(--dc-muted)]">
-                  <span>同步项目</span>
-                  {status.repositories.length > 0 && (
-                    <span className="font-mono text-[11px] tabular-nums text-[var(--dc-faint)]">
-                      {status.repositories.length}
-                    </span>
-                  )}
-                </div>
-
+            {view === "repos" ? (
+              <section aria-label="同步项目" className="flex min-h-0 flex-1 flex-col">
                 {status.repositories.length > 0 ? (
-                  <div className="dc-win-card divide-y divide-[var(--dc-win-border)] overflow-hidden">
+                  <div className="min-h-0 flex-1 overflow-y-auto rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/55 divide-y divide-[var(--dc-line-subtle)]">
                     {status.repositories.map((repo) => {
                       const { name, hostPath } = repoDisplay(repo.remote);
                       return (
                         <div
                           key={repo.remote}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--dc-wash)]"
+                          className="flex items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-[var(--dc-wash)]"
                         >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <FolderGit2 className="h-[15px] w-[15px] shrink-0 text-[var(--dc-accent)]" aria-hidden="true" />
+                          <div className="flex min-w-0 items-center gap-3">
+                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface)] text-[var(--dc-ink-secondary)]">
+                              <FolderGit2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </span>
                             <div className="min-w-0">
                               <div className="truncate text-[13px] font-medium text-[var(--dc-ink)]">{name}</div>
                               {hostPath && (
@@ -893,60 +1034,79 @@ function GatewayInner() {
                     })}
                   </div>
                 ) : (
-                  <div className="dc-win-card flex items-center gap-2.5 px-3.5 py-3 text-[12.5px] text-[var(--dc-muted)]">
-                    <FolderGit2 className="h-[15px] w-[15px] shrink-0 text-[var(--dc-faint)]" aria-hidden="true" />
-                    <span>暂无同步项目</span>
-                    <span className="ml-auto text-[11.5px] text-[var(--dc-faint)]">在 Git 仓库使用 Codex 后自动显示</span>
+                  <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+                    <span className="flex h-11 w-11 items-center justify-center rounded-[12px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] text-[var(--dc-muted)] shadow-[inset_0_1px_0_var(--dc-specular),0_2px_6px_-2px_rgba(15,23,42,0.06)]">
+                      <FolderGit2 className="h-[19px] w-[19px]" aria-hidden="true" />
+                    </span>
+                    <p className="mt-3.5 text-[13.5px] font-medium tracking-[-0.01em] text-[var(--dc-ink)]">
+                      暂无已同步仓库
+                    </p>
+                    <p className="mt-1.5 max-w-[300px] text-[12px] leading-relaxed text-[var(--dc-muted)]">
+                      在本地 Git 仓库使用 Codex 开展对话后，会话轨迹将自动同步至此。
+                    </p>
                   </div>
                 )}
               </section>
-            </div>
-          ) : (
-            /* 连接诊断（零废话副标题，纯 Win11 设置项列表） */
-            <div className="space-y-4">
-              <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">连接诊断</h1>
+            ) : (
+              <div className="flex min-h-0 flex-1 flex-col gap-3.5">
+                <div className="shrink-0 divide-y divide-[var(--dc-line-subtle)] overflow-hidden rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)]/55 text-[12.5px]">
+                  <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                    <span className="text-[var(--dc-muted)]">服务端地址</span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(backendDisplay, setBackendCopied, "已复制服务端地址")}
+                      title="复制"
+                      className="inline-flex min-w-0 items-center gap-1.5 rounded-[5px] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--dc-ink)] hover:bg-[var(--dc-wash)] cursor-pointer"
+                    >
+                      <span className="dc-selectable truncate">{backendDisplay}</span>
+                      {backendCopied ? (
+                        <Check className="h-3 w-3 shrink-0 text-[var(--dc-ok)]" />
+                      ) : (
+                        <Copy className="h-3 w-3 shrink-0 text-[var(--dc-faint)]" />
+                      )}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                    <span className="text-[var(--dc-muted)]">云端状态</span>
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--dc-ink)]">
+                      <span
+                        className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                          offlineError || status.backend_unavailable ? "bg-amber-500" : "bg-emerald-500"
+                        }`}
+                      />
+                      {offlineError ? "本地未响应" : status.backend_unavailable ? "重连中" : "已连接"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                    <span className="text-[var(--dc-muted)]">待上报队列</span>
+                    <span className="tabular-nums text-[var(--dc-ink)]">{status.queued} 条</span>
+                  </div>
+                  {isDesktop && (
+                    <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                      <span className="text-[var(--dc-muted)]">客户端版本</span>
+                      <div className="flex items-center gap-2.5">
+                        <span className="font-mono text-[11.5px] text-[var(--dc-muted)]">v0.1.0</span>
+                        <button
+                          type="button"
+                          disabled={updateBusy}
+                          onClick={() => void handleUpdateClick()}
+                          className="dc-win-btn px-2 py-0.5 text-[11.5px] font-medium disabled:opacity-50 cursor-pointer"
+                        >
+                          {updateMessage || (updateVersion ? "更新并重启" : "检查更新")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
-              <div className="dc-win-card divide-y divide-[var(--dc-win-border)] overflow-hidden text-[12.5px]">
-                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                  <span className="text-[var(--dc-muted)]">服务端地址</span>
-                  <button
-                    type="button"
-                    onClick={() => void copyText(backendDisplay, setBackendCopied, "已复制服务端地址")}
-                    title="复制"
-                    className="inline-flex min-w-0 items-center gap-1.5 rounded-[4px] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--dc-ink)] hover:bg-[var(--dc-wash)] cursor-pointer"
-                  >
-                    <span className="dc-selectable truncate">{backendDisplay}</span>
-                    {backendCopied ? (
-                      <Check className="h-3 w-3 shrink-0 text-[var(--dc-ok)]" />
-                    ) : (
-                      <Copy className="h-3 w-3 shrink-0 text-[var(--dc-faint)]" />
-                    )}
-                  </button>
-                </div>
-                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                  <span className="text-[var(--dc-muted)]">云端状态</span>
-                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--dc-ink)]">
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        offlineError || status.backend_unavailable ? "bg-amber-500" : "bg-emerald-500"
-                      }`}
-                    />
-                    {offlineError ? "本地未响应" : status.backend_unavailable ? "重连中" : "已连接"}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                  <span className="text-[var(--dc-muted)]">待上报队列</span>
-                  <span className="font-mono tabular-nums text-[var(--dc-ink)]">{status.queued}</span>
-                </div>
-              </div>
-
-              <section className="space-y-1.5">
-                <h2 className="px-0.5 text-[12px] font-medium text-[var(--dc-muted)]">最近同步</h2>
-                <div className="dc-win-card overflow-hidden">
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)]/55">
+                  <div className="shrink-0 border-b border-[var(--dc-line-subtle)] px-4 py-2 text-[11.5px] font-medium text-[var(--dc-muted)]">
+                    最近同步活动
+                  </div>
                   {status.activity.length > 0 ? (
-                    <div className="divide-y divide-[var(--dc-win-border)] text-[12px]">
+                    <div className="min-h-0 flex-1 divide-y divide-[var(--dc-line-subtle)] overflow-y-auto text-[12px]">
                       {status.activity.slice(0, 12).map((item, idx) => (
-                        <div key={`${item.time}-${idx}`} className="flex items-center justify-between gap-3 px-3.5 py-2">
+                        <div key={`${item.time}-${idx}`} className="flex items-center justify-between gap-3 px-4 py-2">
                           <span className="text-[var(--dc-ink)]">{EVENT_LABELS[item.kind] || item.kind}</span>
                           <div className="flex items-center gap-2.5">
                             <span className="font-mono text-[11px] tabular-nums text-[var(--dc-faint)]">
@@ -960,13 +1120,15 @@ function GatewayInner() {
                       ))}
                     </div>
                   ) : (
-                    <div className="px-3.5 py-4 text-[12px] text-[var(--dc-faint)]">暂无记录</div>
+                    <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--dc-faint)]">
+                      暂无同步记录
+                    </div>
                   )}
                 </div>
-              </section>
-            </div>
-          )}
-        </main>
+              </div>
+            )}
+          </main>
+        </div>
       </div>
 
       <Modal
@@ -990,7 +1152,7 @@ function GatewayInner() {
           退出 <code className="rounded bg-[var(--dc-wash)] px-1 py-0.5 font-mono text-[12px]">{status.email}</code> 后将暂停后台同步。
         </p>
       </Modal>
-    </WinMicaShell>
+    </DesktopShell>
   );
 }
 

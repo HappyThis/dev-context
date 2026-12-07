@@ -14,7 +14,7 @@ interface AccessModalProps {
   onSaved: () => Promise<void>;
 }
 
-const ROLE_ORDER: AccessRole[] = ["none", "read", "review", "approve"];
+const ROLE_ORDER: AccessRole[] = ["none", "read", "approve"];
 const PAGE_SIZE = 8;
 
 export function AccessModal({ orgId, library, users, onClose, onSaved }: AccessModalProps) {

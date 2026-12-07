@@ -8,23 +8,32 @@ from uuid import UUID, uuid4
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import AwareDatetime, BaseModel, Field, StrictBool, model_validator
-from psycopg.types.json import Jsonb
+from fastapi.staticfiles import StaticFiles
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 from psycopg.errors import UniqueViolation
+from psycopg.types.json import Jsonb
 
 from .core import (
+    KNOWLEDGE_CATEGORIES,
     KNOWLEDGE_DELETE_PREFIX,
-    coverage,
     ROOT,
     connect,
+    coverage,
+    detect_secret,
+    file_at,
+    file_revision_details,
     files_at,
+    knowledge_bytes,
+    knowledge_limit,
     migrate_published_knowledge,
     normalize_remote,
+    pending_trace_stats,
     publish,
-    update_indexes,
+    revision_in_history,
     token_hash,
+    update_indexes,
+    valid_knowledge_path,
     valid_path,
 )
 
@@ -294,6 +303,10 @@ def set_enabled(org: UUID, account: UUID, enabled: bool, u=Depends(admin)):
             raise HTTPException(404)
         if not enabled:
             c.execute("DELETE FROM sessions WHERE account=%s", (account,))
+            c.execute(
+                "UPDATE knowledge_write_grants SET revoked_at=now() WHERE account=%s AND revoked_at IS NULL",
+                (account,),
+            )
     return {"enabled": enabled}
 
 
@@ -343,7 +356,6 @@ def ingest(e: Event, u=Depends(customer)):
         raise HTTPException(422, str(ex))
     body = trace_json(e.body)
     with connect() as c:
-        # Serialize allocation of coverage sequence numbers through commit within an org.
         c.execute("SELECT id FROM orgs WHERE id=%s FOR UPDATE", (u["org"],))
         record = c.execute(
             """INSERT INTO events(org,session_id,event_id,kind,body,roots,occurred_at) VALUES(%s,%s,%s,%s,%s,%s,%s)
@@ -364,24 +376,48 @@ def ingest(e: Event, u=Depends(customer)):
         return record
 
 
-ACCESS_LEVEL = {"none": 0, "read": 1, "review": 2, "approve": 3}
+ACCESS_LEVEL = {"none": 0, "read": 1, "approve": 2}
 ACCESS_MESSAGE = {
     "read": "你没有这个知识库的阅读权限，请联系平台管理员。",
-    "review": "你没有查看变更内容的权限，请联系平台管理员授予审阅权限。",
-    "approve": "你没有审批发布权限，请联系平台管理员。",
+    "approve": "你没有这个知识库的准入审批权限，请联系平台管理员。",
 }
 
 
-def require_access(c, project, actor, minimum):
+def access_role(c, project, actor):
     row = c.execute(
         "SELECT role FROM reviewers WHERE project=%s AND account=%s", (project, actor)
     ).fetchone()
-    if ACCESS_LEVEL[row["role"] if row else "read"] < ACCESS_LEVEL[minimum]:
+    return row["role"] if row else "read"
+
+
+def require_access(c, project, actor, minimum):
+    if ACCESS_LEVEL[access_role(c, project, actor)] < ACCESS_LEVEL[minimum]:
         raise HTTPException(403, ACCESS_MESSAGE[minimum])
 
 
+def active_write_grant(c, project, actor=None):
+    params = [project]
+    extra = ""
+    if actor is not None:
+        extra = " AND g.account=%s"
+        params.append(actor)
+    return c.execute(
+        f"""SELECT g.id, g.project, g.account AS account_id, target.email AS account_email,
+                   g.granted_by AS granted_by_id, granter.email AS granted_by_email,
+                   g.note, g.created, g.expires_at
+            FROM knowledge_write_grants g
+            JOIN accounts target ON target.id = g.account
+            JOIN accounts granter ON granter.id = g.granted_by
+            LEFT JOIN reviewers r ON r.project = g.project AND r.account = g.account
+            WHERE g.project=%s AND g.revoked_at IS NULL AND g.expires_at > now()
+              AND target.enabled AND coalesce(r.role, 'read') <> 'none'{extra}
+            ORDER BY g.created DESC LIMIT 1""",
+        params,
+    ).fetchone()
+
+
 class AccessChanges(BaseModel):
-    roles: dict[UUID, Literal["none", "read", "review", "approve"]]
+    roles: dict[UUID, Literal["none", "read", "approve"]]
 
 
 @api.put("/api/orgs/{org}/projects/{id}/access")
@@ -389,13 +425,24 @@ def set_access(org: UUID, id: UUID, body: AccessChanges, u=Depends(admin)):
     with connect() as c:
         scoped(c, id, org, True)
         for account, role in body.roles.items():
-            if not c.execute("SELECT id FROM accounts WHERE id=%s AND org=%s AND enabled FOR SHARE", (account, org)).fetchone():
+            if not c.execute(
+                "SELECT id FROM accounts WHERE id=%s AND org=%s AND enabled FOR SHARE",
+                (account, org),
+            ).fetchone():
                 raise HTTPException(422, "请为本组织已启用的成员设置权限")
             if role == "read":
                 c.execute("DELETE FROM reviewers WHERE project=%s AND account=%s", (id, account))
             else:
-                c.execute("""INSERT INTO reviewers(project,account,role) VALUES(%s,%s,%s)
-                    ON CONFLICT(project,account) DO UPDATE SET role=excluded.role""", (id, account, role))
+                c.execute(
+                    """INSERT INTO reviewers(project,account,role) VALUES(%s,%s,%s)
+                       ON CONFLICT(project,account) DO UPDATE SET role=excluded.role""",
+                    (id, account, role),
+                )
+            if role == "none":
+                c.execute(
+                    "UPDATE knowledge_write_grants SET revoked_at=now() WHERE project=%s AND account=%s AND revoked_at IS NULL",
+                    (id, account),
+                )
     return {"saved": True}
 
 
@@ -419,59 +466,145 @@ def reviewers(org: UUID, id: UUID, body: Reviewers, u=Depends(admin)):
                 raise HTTPException(422, "该账号已停用，请重新选择审批人")
         c.execute("DELETE FROM reviewers WHERE project=%s AND role='approve'", (id,))
         for account in set(body.accounts):
-            c.execute("""INSERT INTO reviewers(project,account) VALUES(%s,%s) ON CONFLICT(project,account) DO UPDATE SET role='approve'""", (id, account))
+            c.execute(
+                """INSERT INTO reviewers(project,account,role) VALUES(%s,%s,'approve')
+                   ON CONFLICT(project,account) DO UPDATE SET role='approve'""",
+                (id, account),
+            )
     return {"accounts": body.accounts}
 
 
 @api.get("/api/orgs/{org}/libraries")
 def org_libraries(org: UUID, u=Depends(admin)):
     with connect() as c:
-        return c.execute(
-            """SELECT p.id,p.remote,ARRAY(SELECT account FROM reviewers WHERE project=p.id AND role='approve') AS reviewers,
-            COALESCE((SELECT jsonb_object_agg(account,role) FROM reviewers WHERE project=p.id),'{}'::jsonb) AS roles
-            FROM projects p WHERE p.org=%s ORDER BY p.remote""",
+        rows = c.execute(
+            """SELECT p.id,p.remote,p.head,
+                      ARRAY(SELECT account FROM reviewers WHERE project=p.id AND role='approve') AS reviewers,
+                      COALESCE((SELECT jsonb_object_agg(account,role) FROM reviewers WHERE project=p.id),'{}'::jsonb) AS roles
+               FROM projects p WHERE p.org=%s ORDER BY p.remote""",
             (org,),
         ).fetchall()
+    limit = knowledge_limit()
+    for row in rows:
+        row["bytes"] = knowledge_bytes(files_at(row["id"], row["head"]))
+        row["limit"] = limit
+        row.pop("head", None)
+    return rows
 
 
 @api.get("/api/orgs/{org}/libraries/{id}/knowledge")
 def admin_knowledge(org: UUID, id: UUID, u=Depends(admin)):
     with connect() as c:
         project = scoped(c, id, org)
-    return {"remote": project["remote"], "files": files_at(id, project["head"])}
+    files = files_at(id, project["head"])
+    return {
+        "remote": project["remote"],
+        "head": project["head"],
+        "files": files,
+        "bytes": knowledge_bytes(files),
+        "limit": knowledge_limit(),
+    }
 
 
 @api.get("/api/projects")
 def projects(u=Depends(customer)):
     with connect() as c:
-        return c.execute(
-            """SELECT p.id,p.remote,coalesce(assignment.role,'read') AS access,
-      CASE WHEN assignment.role IN ('review','approve') THEN p.current_run END AS current_run,
-      p.head,
-      (assignment.role IS NOT DISTINCT FROM 'approve') AS can_approve,
-      (SELECT id FROM runs WHERE assignment.role IN ('review','approve') AND project=p.id AND kind='analysis' AND status IN ('running','queued') ORDER BY created DESC LIMIT 1) AS active_run,
-      CASE WHEN r.status='ready' AND assignment.role='approve' THEN jsonb_array_length(r.suggestions) ELSE 0 END AS pending
-      FROM projects p LEFT JOIN runs r ON r.id=p.current_run
-      LEFT JOIN reviewers assignment ON assignment.project=p.id AND assignment.account=%s
-      WHERE p.org=%s AND assignment.role IS DISTINCT FROM 'none' ORDER BY pending DESC,p.remote""",
+        rows = c.execute(
+            """SELECT p.id,p.org,p.remote,p.cursor,coalesce(assignment.role,'read') AS access,
+                      CASE WHEN assignment.role='approve' THEN p.current_run END AS current_run,
+                      p.head,
+                      (assignment.role IS NOT DISTINCT FROM 'approve') AS can_approve,
+                      (SELECT id FROM runs
+                        WHERE assignment.role='approve' AND project=p.id AND kind='analysis'
+                          AND status IN ('running','queued')
+                        ORDER BY created DESC LIMIT 1) AS active_run,
+                      CASE WHEN r.status='ready' AND assignment.role='approve'
+                           THEN COALESCE(jsonb_array_length(r.suggestions), 0) ELSE 0 END AS pending
+               FROM projects p
+               LEFT JOIN runs r ON r.id=p.current_run
+               LEFT JOIN reviewers assignment ON assignment.project=p.id AND assignment.account=%s
+               WHERE p.org=%s AND assignment.role IS DISTINCT FROM 'none'
+               ORDER BY pending DESC, p.remote""",
             (u["id"], u["org"]),
         ).fetchall()
+        limit = knowledge_limit()
+        result = []
+        for row in rows:
+            stats = pending_trace_stats(c, row) if row["can_approve"] else {"events": 0, "sessions": 0}
+            grant = active_write_grant(c, row["id"], None if row["can_approve"] else u["id"])
+            files = files_at(row["id"], row["head"])
+            result.append(
+                {
+                    "id": row["id"],
+                    "remote": row["remote"],
+                    "access": row["access"],
+                    "current_run": row["current_run"],
+                    "head": row["head"],
+                    "can_approve": row["can_approve"],
+                    "active_run": row["active_run"],
+                    "pending": row["pending"],
+                    "pending_events": stats["events"],
+                    "pending_sessions": stats["sessions"],
+                    "knowledge_bytes": knowledge_bytes(files),
+                    "knowledge_limit": limit,
+                    "active_grant": grant,
+                }
+            )
+    return result
 
 
 @api.get("/api/projects/{id}/knowledge")
 def knowledge(id: UUID, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"])
+        role = access_role(c, id, u["id"])
+        if ACCESS_LEVEL[role] < ACCESS_LEVEL["read"]:
+            raise HTTPException(403, ACCESS_MESSAGE["read"])
+        can_approve = role == "approve"
+        stats = pending_trace_stats(c, p) if can_approve else {"events": 0, "sessions": 0}
+        grant = active_write_grant(c, id, None if can_approve else u["id"])
+    files = files_at(id, p["head"])
+    return {
+        "head": p["head"],
+        "files": files,
+        "bytes": knowledge_bytes(files),
+        "limit": knowledge_limit(),
+        "categories": list(KNOWLEDGE_CATEGORIES),
+        "pending_events": stats["events"],
+        "pending_sessions": stats["sessions"],
+        "active_grant": grant,
+    }
+
+
+@api.get("/api/projects/{id}/knowledge/history")
+def knowledge_history(
+    id: UUID,
+    path: str = Query(min_length=1, max_length=350),
+    revision: str | None = None,
+    u=Depends(customer),
+):
+    if not valid_path(path):
+        raise HTTPException(422, "无效的文档路径")
+    with connect() as c:
+        p = scoped(c, id, u["org"])
         require_access(c, id, u["id"], "read")
-    return {"head": p["head"], "files": files_at(id, p["head"])}
+    if revision:
+        if not revision_in_history(id, revision, p["head"]):
+            raise HTTPException(404, "历史版本不存在")
+        text = file_at(id, revision, path)
+        if text is None:
+            raise HTTPException(404, "该版本不含此文档")
+        return {"path": path, "revision": revision, "text": text}
+    return {
+        "path": path,
+        "revisions": file_revision_details(id, p["head"], path, limit=20),
+    }
 
 
 @api.get("/api/search")
 def search(repository: str, q: str = "", u=Depends(customer)):
     try:
-        remote = (
-            repository if repository == "@environment" else normalize_remote(repository)
-        )
+        remote = repository if repository == "@environment" else normalize_remote(repository)
     except ValueError as e:
         raise HTTPException(422, str(e))
     with connect() as c:
@@ -482,41 +615,219 @@ def search(repository: str, q: str = "", u=Depends(customer)):
             require_access(c, p["id"], u["id"], "read")
     if not p:
         return []
-    return [
-        {"path": k, "text": v, "version": p["head"]}
-        for k, v in files_at(p["id"], p["head"]).items()
-        if q.casefold() in (k + " " + v).casefold()
-    ]
+    terms = [t for t in q.casefold().split() if t]
+    docs = files_at(p["id"], p["head"])
+    results = []
+    for k, v in sorted(docs.items()):
+        haystack = (k + "\n" + v).casefold()
+        if all(term in haystack for term in terms):
+            results.append({"path": k, "text": v, "version": p["head"]})
+    return results
 
 
-class AnalysisWindow(BaseModel):
-    occurred_from: AwareDatetime | None = None
-    occurred_to: AwareDatetime | None = None
+@api.get("/api/knowledge/files")
+def gateway_knowledge_files(repository: str, path: str | None = None, u=Depends(customer)):
+    try:
+        remote = repository if repository == "@environment" else normalize_remote(repository)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    with connect() as c:
+        p = c.execute(
+            "SELECT * FROM projects WHERE org=%s AND remote=%s", (u["org"], remote)
+        ).fetchone()
+        if not p:
+            raise HTTPException(404, "项目不存在")
+        require_access(c, p["id"], u["id"], "read")
+        grant = active_write_grant(c, p["id"], u["id"])
+    files = files_at(p["id"], p["head"])
+    used = knowledge_bytes(files)
+    limit = knowledge_limit()
+    if path is not None:
+        if not valid_path(path):
+            raise HTTPException(422, "无效的文档路径")
+        if path not in files:
+            raise HTTPException(404, "文档不存在")
+        return {
+            "repository": p["remote"],
+            "head": p["head"],
+            "path": path,
+            "markdown": files[path],
+            "bytes": used,
+            "limit": limit,
+            "categories": list(KNOWLEDGE_CATEGORIES),
+            "write_grant": grant,
+        }
+    return {
+        "repository": p["remote"],
+        "head": p["head"],
+        "files": {k: len(v.encode("utf-8")) for k, v in sorted(files.items())},
+        "bytes": used,
+        "limit": limit,
+        "categories": list(KNOWLEDGE_CATEGORIES),
+        "write_grant": grant,
+    }
 
-    @model_validator(mode="after")
-    def ordered_window(self):
-        if (self.occurred_from is None) != (self.occurred_to is None):
-            raise ValueError("请同时指定分析开始和结束时间")
-        if self.occurred_from is not None and self.occurred_from >= self.occurred_to:
-            raise ValueError("分析结束时间须晚于开始时间")
-        return self
+
+class TemporaryWriteGrantRequest(BaseModel):
+    account_id: UUID | None = None
+    duration_minutes: int = Field(default=30, ge=5, le=240)
+    note: str = Field(default="", max_length=200)
+
+
+@api.get("/api/projects/{id}/write-grant")
+def get_write_grant(id: UUID, u=Depends(customer)):
+    with connect() as c:
+        p = scoped(c, id, u["org"])
+        require_access(c, id, u["id"], "approve")
+        grant = active_write_grant(c, id)
+        members = c.execute(
+            """SELECT a.id, a.email, coalesce(r.role, 'read') AS access
+               FROM accounts a
+               LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
+               WHERE a.org=%s AND a.enabled AND coalesce(r.role, 'read') <> 'none'
+               ORDER BY (a.id=%s) DESC, a.email""",
+            (id, p["org"], u["id"]),
+        ).fetchall()
+    return {"active_grant": grant, "members": members}
+
+
+@api.post("/api/projects/{id}/write-grant", status_code=201)
+def create_write_grant(id: UUID, body: TemporaryWriteGrantRequest, u=Depends(customer)):
+    target_account = body.account_id or u["id"]
+    with connect() as c:
+        p = scoped(c, id, u["org"], True)
+        require_access(c, id, u["id"], "approve")
+        member = c.execute(
+            """SELECT a.id, a.email, a.enabled, coalesce(r.role, 'read') AS access
+               FROM accounts a
+               LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
+               WHERE a.id=%s AND a.org=%s FOR SHARE OF a""",
+            (id, target_account, p["org"]),
+        ).fetchone()
+        if not member or not member["enabled"] or member["access"] == "none":
+            raise HTTPException(422, "只能向本组织已启用且有访问权限的成员授予临时整理权限")
+        # Ensure at most one active temporary write grant per knowledge base.
+        c.execute(
+            "UPDATE knowledge_write_grants SET revoked_at=now() WHERE project=%s AND revoked_at IS NULL",
+            (id,),
+        )
+        grant_id = uuid4()
+        c.execute(
+            """INSERT INTO knowledge_write_grants(id, project, account, granted_by, note, expires_at)
+               VALUES(%s, %s, %s, %s, %s, now() + (%s * interval '1 minute'))""",
+            (grant_id, id, target_account, u["id"], body.note.strip(), body.duration_minutes),
+        )
+        grant = active_write_grant(c, id)
+    return {"active_grant": grant}
+
+
+@api.delete("/api/projects/{id}/write-grant")
+def revoke_write_grant(id: UUID, u=Depends(customer)):
+    with connect() as c:
+        scoped(c, id, u["org"], True)
+        require_access(c, id, u["id"], "approve")
+        c.execute(
+            "UPDATE knowledge_write_grants SET revoked_at=now() WHERE project=%s AND revoked_at IS NULL",
+            (id,),
+        )
+    return {"revoked": True}
+
+
+class KnowledgeWrite(BaseModel):
+    repository: str = Field(min_length=1, max_length=350)
+    action: Literal["write", "delete"]
+    path: str = Field(min_length=1, max_length=350)
+    markdown: str | None = Field(default=None, max_length=65536)
+    baseline: str | None = None
+
+
+@api.post("/api/knowledge/write")
+def write_knowledge(body: KnowledgeWrite, u=Depends(customer)):
+    try:
+        remote = (
+            body.repository
+            if body.repository == "@environment"
+            else normalize_remote(body.repository)
+        )
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    if not valid_knowledge_path(body.path):
+        raise HTTPException(
+            422,
+            f"路径必须位于固定分类下的一级 Markdown 文件（{' / '.join(KNOWLEDGE_CATEGORIES)}），例如 deployment/prod.md",
+        )
+    if body.action == "write":
+        if not body.markdown or not body.markdown.strip():
+            raise HTTPException(422, "写入知识需要非空 Markdown 正文")
+        secret_err = detect_secret(body.markdown)
+        if secret_err:
+            raise HTTPException(422, secret_err)
+    with connect() as c:
+        p = c.execute(
+            "SELECT * FROM projects WHERE org=%s AND remote=%s FOR UPDATE",
+            (u["org"], remote),
+        ).fetchone()
+        if not p:
+            raise HTTPException(404, "项目不存在")
+        require_access(c, p["id"], u["id"], "read")
+        grant = active_write_grant(c, p["id"], u["id"])
+        if not grant:
+            raise HTTPException(403, "当前没有有效的临时整理授权，请先由知识准入人在工作台开启临时授权")
+        if body.baseline is not None and body.baseline != p["head"]:
+            raise HTTPException(409, "知识版本已更新，请重新读取最新版本后再修改")
+        docs = files_at(p["id"], p["head"])
+        if body.action == "delete" and body.path not in docs:
+            raise HTTPException(404, "要删除的知识文档不存在")
+        changes = {body.path: None if body.action == "delete" else body.markdown}
+        changes = update_indexes(p["remote"], docs, changes)
+        merged = {k: v for k, v in (docs | changes).items() if v is not None}
+        enforce_capacity(merged)
+        message = (
+            f"Agent-Grant-{body.action} {body.path} by {u['email']} "
+            f"(grant {grant['id']}, granted by {grant['granted_by_email']})"
+        )
+        if body.action == "delete":
+            message += f"\n\n{KNOWLEDGE_DELETE_PREFIX}{body.path}"
+        head = publish(p["id"], p["head"], changes, message)
+        c.execute(
+            "UPDATE runs SET status='superseded',finished=now() WHERE project=%s AND status='ready'",
+            (p["id"],),
+        )
+        c.execute(
+            "UPDATE projects SET head=%s,generation=generation+1,current_run=NULL WHERE id=%s",
+            (head, p["id"]),
+        )
+        used = knowledge_bytes(merged)
+    return {
+        "head": head,
+        "path": body.path,
+        "action": body.action,
+        "bytes": used,
+        "limit": knowledge_limit(),
+    }
 
 
 @api.post("/api/projects/{id}/analyze", status_code=202)
-def analyze(id: UUID, window: AnalysisWindow, u=Depends(customer)):
+def analyze(id: UUID, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"], True)
-        require_access(c, id, u["id"], "review")
+        require_access(c, id, u["id"], "approve")
         end = coverage(c, p)
-        start = p["cursor"] if window.occurred_from is None else 0
+        start = p["cursor"]
         if end <= start:
             raise HTTPException(409, "没有待分析的增量")
+        active = c.execute(
+            "SELECT id,status FROM runs WHERE project=%s AND kind='analysis' AND status IN ('queued','running') ORDER BY created DESC LIMIT 1",
+            (id,),
+        ).fetchone()
+        if active:
+            return active
         generation = p["generation"] + 1
         c.execute("UPDATE projects SET generation=%s WHERE id=%s", (generation, id))
         return c.execute(
-            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,occurred_from,occurred_to,status,actor)
-          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s) RETURNING id,status""",
-            (uuid4(), id, generation, p["head"], start, end, window.occurred_from, window.occurred_to, u["id"]),
+            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,kind,actor)
+               VALUES(%s,%s,%s,%s,%s,%s,'queued','analysis',%s) RETURNING id,status""",
+            (uuid4(), id, generation, p["head"], start, end, u["id"]),
         ).fetchone()
 
 
@@ -525,11 +836,9 @@ def scoped_run(c, run, org, actor):
         "SELECT r.* FROM runs r JOIN projects p ON p.id=r.project WHERE r.id=%s AND p.org=%s",
         (run, org),
     ).fetchone()
-    if not row or (row["kind"] == "chat" and row["actor"] != actor and not row["suggestions"]):
+    if not row or row["kind"] != "analysis":
         raise HTTPException(404)
-    require_access(c, row["project"], actor, "review")
-    if row["kind"] == "chat" and row["actor"] != actor:
-        row = row | {"request": None, "reply": None}
+    require_access(c, row["project"], actor, "approve")
     return row
 
 
@@ -553,21 +862,20 @@ def progress(run: UUID, after: int = 0, u=Depends(customer)):
 def project_runs(id: UUID, offset: int = 0, u=Depends(customer)):
     with connect() as c:
         scoped(c, id, u["org"])
-        require_access(c, id, u["id"], "review")
+        require_access(c, id, u["id"], "approve")
         return c.execute(
-            """SELECT id, kind, status, created, occurred_from, occurred_to, start_seq, end_seq,
+            """SELECT id, kind, status, created, start_seq, end_seq,
                       report_summary, COALESCE(jsonb_array_length(suggestions), 0) AS items, published_head
-               FROM runs WHERE project=%s AND (kind='analysis' OR jsonb_array_length(suggestions)>0)
+               FROM runs WHERE project=%s AND kind='analysis'
                ORDER BY created DESC, id DESC LIMIT 50 OFFSET %s""",
             (id, max(0, offset)),
         ).fetchall()
 
 
 def enforce_capacity(docs):
-    if sum(len(text.encode()) for text in docs.values()) > int(
-        os.getenv("DEVCONTEXT_KNOWLEDGE_BYTES", "65536")
-    ):
-        raise HTTPException(409, "活跃知识库超过容量上限，需要合并或归档")
+    limit = knowledge_limit()
+    if knowledge_bytes(docs) > limit:
+        raise HTTPException(409, f"活跃知识库超过容量上限（{limit} 字节），需要精简或删除旧文档")
 
 
 class ItemDecision(BaseModel):
@@ -607,19 +915,21 @@ def approve(run: UUID, body: Decision, u=Depends(customer)):
         if selected:
             docs = files_at(p["id"], head)
             changes = {
-                item["path"]: None if item["action"] in ("archive", "delete") else item["markdown"]
+                item["path"]: None if item["action"] in ("delete", "archive") else item["markdown"]
                 for item in selected
             }
             changes = update_indexes(p["remote"], docs, changes)
             enforce_capacity({path: text for path, text in (docs | changes).items() if text is not None})
             message = f"Approve {run}"
-            deleted = [f"{KNOWLEDGE_DELETE_PREFIX}{item['path']}" for item in selected if item["action"] == "delete"]
+            deleted = [
+                f"{KNOWLEDGE_DELETE_PREFIX}{item['path']}"
+                for item in selected
+                if item["action"] == "delete"
+            ]
             if deleted:
                 message += "\n\n" + "\n".join(deleted)
             head = publish(p["id"], head, changes, message)
-        cursor = p["cursor"]
-        if r["kind"] == "analysis" and r["occurred_from"] is None:
-            cursor = max(cursor, r["end_seq"])
+        cursor = max(p["cursor"], r["end_seq"])
         c.execute(
             "UPDATE projects SET head=%s,cursor=%s,generation=generation+1 WHERE id=%s",
             (head, cursor, p["id"]),
@@ -629,23 +939,26 @@ def approve(run: UUID, body: Decision, u=Depends(customer)):
                WHERE id=%s""",
             (Jsonb(decisions), u["id"], head, run),
         )
-        c.execute("INSERT INTO run_events(run,body) VALUES(%s,%s)", (run, Jsonb({"type": "report.approved", "head": head})))
+        c.execute(
+            "INSERT INTO run_events(run,body) VALUES(%s,%s)",
+            (run, Jsonb({"type": "report.approved", "head": head})),
+        )
         end = coverage(c, p)
         in_flight = c.execute(
-            """SELECT id,actor FROM runs WHERE project=%s AND kind='analysis' AND occurred_from IS NULL
+            """SELECT id,actor FROM runs WHERE project=%s AND kind='analysis'
                AND status IN ('queued','running') ORDER BY created DESC LIMIT 1""",
             (p["id"],),
         ).fetchone()
         if in_flight:
             c.execute(
                 """UPDATE runs SET status='superseded',finished=now() WHERE project=%s AND kind='analysis'
-                   AND occurred_from IS NULL AND status='queued'""",
+                   AND status='queued'""",
                 (p["id"],),
             )
             if end > cursor:
                 c.execute(
-                    """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,actor)
-                       VALUES(%s,%s,%s,%s,%s,%s,'queued',%s)""",
+                    """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,kind,actor)
+                       VALUES(%s,%s,%s,%s,%s,%s,'queued','analysis',%s)""",
                     (uuid4(), p["id"], p["generation"] + 1, head, cursor, end, in_flight["actor"]),
                 )
         return {"head": head, "decisions": decisions}
@@ -673,58 +986,6 @@ def password_change(body: ChangePassword, u=Depends(customer)):
     return {"saved": True}
 
 
-class ChatInput(AnalysisWindow):
-    baseline: str
-    path: str
-    message: str = Field(min_length=1, max_length=12000)
-
-
-@api.post("/api/projects/{id}/chat", status_code=202)
-def chat(id: UUID, body: ChatInput, u=Depends(customer)):
-    if not valid_path(body.path):
-        raise HTTPException(422, "无效的 Markdown 路径")
-    with connect() as c:
-        p = scoped(c, id, u["org"], True)
-        require_access(c, id, u["id"], "review")
-        if body.baseline != p["head"]:
-            raise HTTPException(409, "知识版本已更新")
-        if c.execute(
-            "SELECT id FROM runs WHERE project=%s AND actor=%s AND kind='chat' AND status IN ('queued','running')",
-            (id, u["id"]),
-        ).fetchone():
-            raise HTTPException(409, "上一轮仍在处理")
-        cutoff = coverage(c, p)
-        run = uuid4()
-        c.execute(
-            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,occurred_from,occurred_to,status,kind,actor,request)
-          VALUES(%s,%s,%s,%s,0,%s,%s,%s,'queued','chat',%s,%s)""",
-            (
-                run,
-                id,
-                p["generation"],
-                p["head"],
-                cutoff,
-                body.occurred_from,
-                body.occurred_to,
-                u["id"],
-                Jsonb({"path": body.path, "message": body.message}),
-            ),
-        )
-    return {"id": run, "status": "queued"}
-
-
-@api.get("/api/projects/{id}/chat")
-def conversation(id: UUID, u=Depends(customer)):
-    with connect() as c:
-        scoped(c, id, u["org"])
-        require_access(c, id, u["id"], "review")
-        return c.execute(
-            """SELECT id,request,reply,status,COALESCE(jsonb_array_length(suggestions),0)>0 AS has_report
-               FROM runs WHERE project=%s AND actor=%s AND kind='chat' ORDER BY created""",
-            (id, u["id"]),
-        ).fetchall()
-
-
 @api.get("/api/runs/{run}/stream")
 def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
     import time
@@ -741,7 +1002,7 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
         cursor = after
         while True:
             try:
-                account = customer(request)
+                account = user(request, "customer", allow_legacy_cookie=True)
             except HTTPException:
                 return
             with connect() as c:
@@ -773,10 +1034,18 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
 @api.post("/api/logout")
 def logout(request: Request, response: Response, console: Console | None = None):
     cookie = SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE)
-    if token := request.cookies.get(cookie):
-        with connect() as c:
-            c.execute("DELETE FROM sessions WHERE token=%s", (token_hash(token),))
+    tokens = {request.cookies.get(cookie, "")}
+    if console is None:
+        tokens.update(request.cookies.get(name, "") for name in SESSION_COOKIES.values())
+    with connect() as c:
+        for token in tokens:
+            if token:
+                c.execute("DELETE FROM sessions WHERE token=%s", (token_hash(token),))
     response.delete_cookie(cookie)
+    if console is None:
+        for name in SESSION_COOKIES.values():
+            response.delete_cookie(name)
+        response.delete_cookie(LEGACY_SESSION_COOKIE)
     return {"logout": True}
 
 

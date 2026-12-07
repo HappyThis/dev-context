@@ -15,9 +15,50 @@ DATA = Path(
     os.environ.get("DEVCONTEXT_DATA", Path.home() / ".local/share/devcontext-dev")
 ).resolve()
 
+KNOWLEDGE_CATEGORIES = ("deployment", "external", "decisions", "operations")
+KNOWLEDGE_CATEGORY_LABELS = {
+    "deployment": "部署与域名",
+    "external": "外部契约",
+    "decisions": "设计决策",
+    "operations": "运维红线",
+}
+KNOWLEDGE_DELETE_PREFIX = "Knowledge-Delete: "
+INDEX_MARKER = "<!-- devcontext:files -->"
+
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{24,}\b"),
+    re.compile(
+        r"(?i)\b(?:password|passwd|secret_key|api_key|access_token|private_key)\s*[:=]\s*['\"]?"
+        r"(?!<|\$\{|\$|your_|example|placeholder|changeme|\*{3})([A-Za-z0-9_./+!@#$%^&*=-]{10,})"
+    ),
+    re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|redis|mongodb|amqp)://[^/\s:@]+:[^/\s@]{4,}@"),
+)
+
 
 def connect():
     return psycopg.connect(os.environ.get("DATABASE_URL", ""), row_factory=dict_row)
+
+
+def knowledge_limit():
+    return int(os.getenv("DEVCONTEXT_KNOWLEDGE_BYTES", "65536"))
+
+
+def knowledge_bytes(docs):
+    return sum(len(text.encode("utf-8")) for text in docs.values() if text is not None)
+
+
+def detect_secret(text):
+    if not text:
+        return None
+    for pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            return "内容疑似包含明文密码、Token 或密钥，请改为记录凭据获取入口"
+    return None
 
 
 def normalize_remote(value):
@@ -47,6 +88,7 @@ def normalize_remote(value):
 
 
 def valid_path(path):
+    """Validate any safe repository-relative Markdown path (including legacy files and indexes)."""
     p = PurePosixPath(path)
     return (
         len(path) < 350
@@ -57,6 +99,21 @@ def valid_path(path):
         and not p.name.startswith(".")
         and not any(ord(c) < 32 or c in "\\:" for c in path)
     )
+
+
+def valid_knowledge_path(path):
+    """Enforce fixed 4 top-level categories with single-level slugged Markdown filenames."""
+    if not valid_path(path):
+        return False
+    p = PurePosixPath(path)
+    if len(p.parts) != 2:
+        return False
+    category, filename = p.parts
+    if category not in KNOWLEDGE_CATEGORIES:
+        return False
+    if filename == "index.md":
+        return False
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,80}\.md", filename))
 
 
 def git_dir(project):
@@ -99,31 +156,32 @@ def revision_in_history(project, revision, head):
     return True
 
 
-KNOWLEDGE_DELETE_PREFIX = "Knowledge-Delete: "
-
-
-def archived_paths(project, head):
-    if not head:
-        return []
-    args = ("log", "--no-renames", "--diff-filter=D")
-    paths = git(project, *args, "--format=", "--name-only", "-z", head)
-    archived = []
-    for path in sorted({path.strip("\n") for path in paths.decode().split("\0")}):
-        if not valid_path(path) or PurePosixPath(path).name == "index.md" or file_at(project, head, path) is not None:
-            continue
-        message = git(project, *args, "-1", "--format=%B", head, "--", path).decode()
-        if f"{KNOWLEDGE_DELETE_PREFIX}{path}" not in message.splitlines():
-            archived.append(path)
-    return archived
-
-
 def file_revisions(project, head, path):
     if not head:
         return []
     return git(project, "log", "--format=%H", head, "--", path).decode().splitlines()
 
 
-INDEX_MARKER = "<!-- devcontext:files -->"
+def file_revision_details(project, head, path, limit=20):
+    if not head:
+        return []
+    raw = git(
+        project,
+        "log",
+        f"-n{max(1, min(50, limit))}",
+        "--format=%H%x09%ct%x09%s",
+        head,
+        "--",
+        path,
+    ).decode().splitlines()
+    entries = []
+    for line in raw:
+        parts = line.split("\t", 2)
+        if len(parts) == 3:
+            entries.append(
+                {"revision": parts[0], "timestamp": int(parts[1]), "subject": parts[2]}
+            )
+    return entries
 
 
 def update_indexes(remote, docs, changes):
@@ -254,3 +312,20 @@ def coverage(c, project):
         "SELECT coalesce(max(seq),0) AS n FROM event_projects WHERE project=%s",
         (project["id"],),
     ).fetchone()["n"]
+
+
+def pending_trace_stats(c, project):
+    if project["remote"] == "@environment":
+        row = c.execute(
+            """SELECT count(*) AS events, count(DISTINCT session_id) AS sessions
+               FROM events WHERE org=%s AND seq>%s""",
+            (project["org"], project["cursor"]),
+        ).fetchone()
+    else:
+        row = c.execute(
+            """SELECT count(*) AS events, count(DISTINCT e.session_id) AS sessions
+               FROM events e JOIN event_projects ep ON ep.seq=e.seq
+               WHERE ep.project=%s AND e.seq>%s""",
+            (project["id"], project["cursor"]),
+        ).fetchone()
+    return {"events": int(row["events"]), "sessions": int(row["sessions"])}

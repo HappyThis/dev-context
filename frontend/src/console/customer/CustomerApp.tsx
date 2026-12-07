@@ -1,40 +1,50 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  Activity,
   BookOpen,
-  CalendarClock,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Copy,
   ExternalLink,
   Globe,
   KeyRound,
   Laptop,
-  Loader2,
   LogOut,
-  PanelRightClose,
-  PanelRightOpen,
   Play,
   Search,
   ShieldCheck,
   Sparkles,
   User,
+  XCircle,
 } from "lucide-react";
+import { AccountMenu } from "@/components/AccountMenu";
 import { AppShell } from "@/components/AppShell";
 import { Badge } from "@/components/Badge";
 import { Button } from "@/components/Button";
 import type { CommandItem } from "@/components/CommandPalette";
-import { friendlyDocTitle } from "@/components/FileTree";
 import { LibraryReader } from "@/components/LibraryReader";
 import { Modal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { apiFetch } from "@/lib/api";
-import { ACCESS_LABELS, projectName, splitProjectName, toDatetimeLocalValue } from "@/lib/format";
-import type { AnalysisRun, ChatTurn, KnowledgeFiles, ProjectSummary, SessionAccount } from "@/lib/types";
+import {
+  ACCESS_LABELS,
+  formatBytes,
+  formatCountdown,
+  projectName,
+  splitProjectName,
+} from "@/lib/format";
+import type {
+  AnalysisRun,
+  KnowledgeFiles,
+  ProjectSummary,
+  SessionAccount,
+  WriteGrant,
+} from "@/lib/types";
 import { useHashParts } from "../useHashParts";
-import { AgentChatPanel } from "./AgentChatPanel";
+import { AnalysisProgressBar, type AnalysisProgressState } from "./AnalysisProgressBar";
 import { ApprovalView } from "./ApprovalView";
+import { WriteGrantModal } from "./WriteGrantModal";
 
 interface CustomerAppProps {
   account: SessionAccount;
@@ -70,21 +80,17 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   const [onlyPending, setOnlyPending] = useState(false);
 
   const [knowledge, setKnowledge] = useState<KnowledgeFiles>({ head: "", files: {} });
-  const [chatTurns, setChatTurns] = useState<ChatTurn[]>([]);
   const [projectLoading, setProjectLoading] = useState(false);
-  const [mobilePane, setMobilePane] = useState<"doc" | "chat">("doc");
-  const [desktopChatOpen, setDesktopChatOpen] = useState(true);
 
-  // 分析操作下拉（收纳低频「按时间分析」）
-  const [analyzeMenuOpen, setAnalyzeMenuOpen] = useState(false);
-  const analyzeMenuRef = useRef<HTMLDivElement>(null);
-
-  const [watchingAnalysis, setWatchingAnalysis] = useState(false);
-  const [watchingChat, setWatchingChat] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgressState | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const streamRef = useRef<EventSource | null>(null);
   const currentProjectRef = useRef<string>(projectId);
   currentProjectRef.current = projectId;
+
+  const [grantModalOpen, setGrantModalOpen] = useState(false);
+  const [revokingGrant, setRevokingGrant] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [pairedSuccess, setPairedSuccess] = useState(false);
@@ -95,12 +101,6 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   const [pwNew, setPwNew] = useState("");
   const [pwBusy, setPwBusy] = useState(false);
   const [pwError, setPwError] = useState("");
-
-  const [timeOpen, setTimeOpen] = useState(false);
-  const [timeFrom, setTimeFrom] = useState("");
-  const [timeTo, setTimeTo] = useState("");
-  const [timeBusy, setTimeBusy] = useState(false);
-  const [timeError, setTimeError] = useState("");
 
   const loadProjects = useCallback(async () => {
     const list = await apiFetch<ProjectSummary[]>("/projects", "GET", undefined, "customer");
@@ -115,23 +115,27 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
     });
   }, [loadProjects, refreshTick, notify]);
 
-  useEffect(() => {
-    if (!analyzeMenuOpen) return;
-    const onPointer = (e: PointerEvent) => {
-      if (analyzeMenuRef.current && !analyzeMenuRef.current.contains(e.target as Node)) {
-        setAnalyzeMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointer);
-    return () => document.removeEventListener("pointerdown", onPointer);
-  }, [analyzeMenuOpen]);
-
   const activeProject = useMemo(
     () => projects.find((item) => item.id === projectId) ?? null,
     [projects, projectId],
   );
-  const canReview = Boolean(activeProject && ["review", "approve"].includes(activeProject.access));
+  const canApprove = Boolean(activeProject?.can_approve);
+  const activeGrant: WriteGrant | null = knowledge.active_grant ?? activeProject?.active_grant ?? null;
 
+  // Live countdown ticker whenever a temporary write grant is active.
+  useEffect(() => {
+    if (!activeGrant) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (new Date(activeGrant.expires_at).getTime() <= now) {
+        setRefreshTick((t) => t + 1);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeGrant]);
+
+  // Periodic background refresh for access/pending changes.
   const displayedAccess = activeProject?.access ?? null;
   useEffect(() => {
     if (!displayedAccess) return;
@@ -143,7 +147,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
         const list = await apiFetch<ProjectSummary[]>("/projects", "GET", undefined, "customer");
         setProjects(list);
       } catch {
-        // 静默忽略后台刷新失败
+        // ignore silent poll errors
       } finally {
         running = false;
       }
@@ -161,15 +165,13 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   const closeStream = useCallback(() => {
     streamRef.current?.close();
     streamRef.current = null;
-    setWatchingAnalysis(false);
-    setWatchingChat(false);
+    setAnalysisProgress(null);
   }, []);
 
   const watchRun = useCallback(
-    (runId: string, kind: "analysis" | "chat") => {
+    (runId: string) => {
       closeStream();
-      if (kind === "analysis") setWatchingAnalysis(true);
-      else setWatchingChat(true);
+      setAnalysisProgress({ stage: "queued", startedAt: Date.now() });
 
       const expectedProject = currentProjectRef.current;
       const source = new EventSource(`/api/runs/${runId}/stream`);
@@ -179,137 +181,151 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
         source.close();
         if (streamRef.current === source) {
           streamRef.current = null;
-          setWatchingAnalysis(false);
-          setWatchingChat(false);
+          setAnalysisProgress(null);
           setRefreshTick((t) => t + 1);
         }
       });
+
+      source.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data) as Record<string, unknown>;
+          const type = String(payload.type || "");
+          setAnalysisProgress((prev) => {
+            const base: AnalysisProgressState = prev ?? { stage: "queued", startedAt: Date.now() };
+            if (type === "stage.changed") {
+              const stage = payload.stage as AnalysisProgressState["stage"];
+              return {
+                ...base,
+                stage: stage || base.stage,
+                sessions: typeof payload.sessions === "number" ? payload.sessions : base.sessions,
+                events: typeof payload.events === "number" ? payload.events : base.events,
+              };
+            }
+            if (type === "tool.completed") {
+              return {
+                ...base,
+                stage: base.stage === "queued" ? "investigating" : base.stage,
+                lastTool: typeof payload.name === "string" ? payload.name : base.lastTool,
+                checkedTotal:
+                  typeof payload.checked_total === "number"
+                    ? payload.checked_total
+                    : base.checkedTotal,
+              };
+            }
+            return base;
+          });
+        } catch {
+          // ignore malformed SSE event
+        }
+      };
 
       source.addEventListener("end", async () => {
         source.close();
         if (streamRef.current !== source) return;
         streamRef.current = null;
-        setWatchingAnalysis(false);
-        setWatchingChat(false);
+        setAnalysisProgress(null);
         try {
           const run = await apiFetch<AnalysisRun>(`/runs/${runId}`, "GET", undefined, "customer");
           if (currentProjectRef.current !== expectedProject) return;
-          setRefreshTick((t) => t + 1);
-          if (run.kind === "analysis" && run.status === "ready") {
-            location.hash = `#project/${expectedProject}/report/${runId}`;
-          } else if (run.status === "failed") {
-            notify("处理失败，请重试。", "error");
-          } else if (run.status === "incomplete") {
-            notify("任务未能完成，请重试。", "error");
+          if (run.status === "ready") {
+            await loadProjects();
+            const count = run.suggestions?.length ?? 0;
+            notify(
+              count > 0 ? `分析完成，生成 ${count} 条待审批建议` : "分析完成，未发现需要新增的仓库外知识",
+              "success",
+            );
+            location.hash = `#project/${expectedProject}/report/${run.id}`;
+            return;
           }
+          if (run.status === "failed" || run.status === "incomplete") {
+            notify(
+              run.status === "incomplete" ? "分析超时或达到轮次上限，请稍后重试" : "分析任务失败，请检查模型配置或运行记录",
+              "error",
+            );
+          }
+          setRefreshTick((t) => t + 1);
         } catch (err) {
-          notify(err instanceof Error ? err.message : "读取任务状态失败", "error");
+          notify(err instanceof Error ? err.message : "读取分析结果失败", "error");
         }
       });
     },
-    [closeStream, notify],
+    [closeStream, loadProjects, notify],
   );
 
-  useEffect(() => closeStream, [projectId, closeStream]);
-
-  const loadProjectContent = useCallback(async () => {
-    if (!activeProject) return;
-    setProjectLoading(true);
-    try {
-      const [k, chat] = await Promise.all([
-        apiFetch<KnowledgeFiles>(`/projects/${activeProject.id}/knowledge`, "GET", undefined, "customer"),
-        canReview
-          ? apiFetch<ChatTurn[]>(`/projects/${activeProject.id}/chat`, "GET", undefined, "customer")
-          : Promise.resolve<ChatTurn[]>([]),
-      ]);
-      setKnowledge(k);
-      setChatTurns(chat);
-      const pendingChat = [...chat].reverse().find((t) => ["running", "queued"].includes(t.status));
-      if (activeProject.active_run) {
-        watchRun(activeProject.active_run, "analysis");
-      } else if (pendingChat) {
-        watchRun(pendingChat.id, "chat");
-      }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "加载项目内容失败", "error");
-    } finally {
-      setProjectLoading(false);
-    }
-  }, [activeProject, canReview, watchRun, notify]);
-
   useEffect(() => {
-    if (area === "project" && activeProject) {
-      void loadProjectContent();
+    if (area !== "project" || !projectId || !activeProject) {
+      closeStream();
+      return;
     }
-  }, [area, activeProject?.id, activeProject?.head, activeProject?.access, refreshTick, loadProjectContent]);
+    let cancelled = false;
+    setProjectLoading(true);
+    (async () => {
+      try {
+        const k = await apiFetch<KnowledgeFiles>(
+          `/projects/${projectId}/knowledge`,
+          "GET",
+          undefined,
+          "customer",
+        );
+        if (cancelled) return;
+        setKnowledge(k);
+        if (activeProject.active_run && !streamRef.current) {
+          watchRun(activeProject.active_run);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          notify(err instanceof Error ? err.message : "加载项目知识失败", "error");
+        }
+      } finally {
+        if (!cancelled) setProjectLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [area, projectId, activeProject?.id, activeProject?.head, activeProject?.active_run, refreshTick, closeStream, watchRun, notify]);
+
+  useEffect(() => () => closeStream(), [closeStream]);
 
   async function triggerAnalyze() {
-    if (!activeProject || watchingAnalysis) return;
+    if (!activeProject || analysisProgress) return;
     try {
-      const run = await apiFetch<{ id: string }>(`/projects/${activeProject.id}/analyze`, "POST", {}, "customer");
-      watchRun(run.id, "analysis");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "无法发起分析", "error");
-    }
-  }
-
-  function applyQuickRange(hours: number) {
-    const now = new Date();
-    const start = new Date(now.getTime() - hours * 3600 * 1000);
-    setTimeFrom(toDatetimeLocalValue(start));
-    setTimeTo(toDatetimeLocalValue(now));
-  }
-
-  async function submitTimeAnalyze(event: FormEvent) {
-    event.preventDefault();
-    if (!activeProject || timeBusy) return;
-    setTimeBusy(true);
-    setTimeError("");
-    try {
-      const run = await apiFetch<{ id: string }>(
+      const r = await apiFetch<{ id: string }>(
         `/projects/${activeProject.id}/analyze`,
         "POST",
-        {
-          occurred_from: new Date(timeFrom).toISOString(),
-          occurred_to: new Date(timeTo).toISOString(),
-        },
+        undefined,
         "customer",
       );
-      setTimeOpen(false);
-      notify("已创建时间范围分析", "success");
-      watchRun(run.id, "analysis");
+      notify("已启动增量轨迹分析", "info");
+      watchRun(r.id);
     } catch (err) {
-      setTimeError(err instanceof Error ? err.message : "发起时间范围分析失败");
-    } finally {
-      setTimeBusy(false);
+      notify(err instanceof Error ? err.message : "创建分析任务失败", "error");
     }
   }
 
-  async function handleSendChat(message: string) {
-    if (!activeProject) return;
-    const run = await apiFetch<{ id: string }>(
-      `/projects/${activeProject.id}/chat`,
-      "POST",
-      {
-        baseline: knowledge.head || "",
-        path: activeFile,
-        message,
-      },
-      "customer",
-    );
-    watchRun(run.id, "chat");
+  async function handleRevokeGrant() {
+    if (!activeProject || revokingGrant) return;
+    setRevokingGrant(true);
+    try {
+      await apiFetch(`/projects/${activeProject.id}/write-grant`, "DELETE", undefined, "customer");
+      notify("已立即收回临时整理授权", "success");
+      setRefreshTick((t) => t + 1);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "收回授权失败", "error");
+    } finally {
+      setRevokingGrant(false);
+    }
   }
 
   async function handlePairDevice() {
-    const code = parts[1];
-    if (!code || pairingBusy) return;
+    if (pairingBusy) return;
     setPairingBusy(true);
     try {
-      await apiFetch("/devices/authorize", "POST", { user_code: code }, "customer");
+      await apiFetch("/devices/authorize", "POST", { user_code: parts[1] }, "customer");
       setPairedSuccess(true);
-      notify("本机 Gateway 授权成功", "success");
+      notify("已授权本机 Gateway", "success");
     } catch (err) {
-      notify(err instanceof Error ? err.message : "授权失败", "error");
+      notify(err instanceof Error ? err.message : "设备授权失败", "error");
     } finally {
       setPairingBusy(false);
     }
@@ -322,9 +338,9 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
     setPwError("");
     try {
       await apiFetch("/password", "POST", { current: pwCurrent, new: pwNew }, "customer");
-      setPwOpen(false);
       setPwCurrent("");
       setPwNew("");
+      setPwOpen(false);
       notify("密码已更新", "success");
     } catch (err) {
       setPwError(err instanceof Error ? err.message : "修改密码失败");
@@ -333,342 +349,135 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
     }
   }
 
-  const totalPending = projects.reduce((sum, item) => sum + (item.can_approve ? item.pending : 0), 0);
-  const activeFile = area === "project" && !isReportTab ? decodeURIComponent(parts[3] || "index.md") : "index.md";
-  const knowledgePaths = useMemo(
-    () => [...new Set(["index.md", ...Object.keys(knowledge.files)])].sort(),
-    [knowledge.files],
+  const totalPending = useMemo(
+    () => projects.reduce((sum, item) => sum + (item.can_approve ? item.pending : 0), 0),
+    [projects],
   );
 
   const filteredProjects = useMemo(() => {
     const q = projectFilter.trim().toLowerCase();
-    return projects.filter((p) => {
-      if (onlyPending && !(p.can_approve && p.pending > 0)) return false;
-      if (q && !projectName(p.remote).toLowerCase().includes(q)) return false;
-      return true;
+    return projects.filter((item) => {
+      if (onlyPending && !(item.can_approve && item.pending > 0)) return false;
+      if (!q) return true;
+      return projectName(item.remote).toLowerCase().includes(q) || item.remote.toLowerCase().includes(q);
     });
   }, [projects, projectFilter, onlyPending]);
 
+  const knowledgePaths = useMemo(
+    () => [...new Set(["index.md", ...Object.keys(knowledge.files)])].sort(),
+    [knowledge.files],
+  );
+  const activeDocPath = !isReportTab && parts[3] ? decodeURIComponent(parts[3]) : "index.md";
+
   const commandItems = useMemo<CommandItem[]>(() => {
-    const list: CommandItem[] = projects.map((p) => {
+    const items: CommandItem[] = [
+      { id: "nav-projects", label: "前往 项目知识库", group: "导航", onSelect: () => (location.hash = "#projects") },
+      { id: "nav-setup", label: "前往 接入指南", group: "导航", onSelect: () => (location.hash = "#setup") },
+      { id: "nav-account", label: "前往 我的账号", group: "导航", onSelect: () => (location.hash = "#account") },
+    ];
+    for (const p of projects) {
       const { title, group } = splitProjectName(p.remote);
-      return {
+      items.push({
         id: `proj-${p.id}`,
-        group: "项目知识库",
         label: title,
-        subtitle: group || "组织共享知识",
+        subtitle: group || undefined,
+        group: "知识库",
         keywords: p.remote,
-        icon: p.remote === "@environment" ? <Globe className="h-4 w-4" /> : <BookOpen className="h-4 w-4" />,
         onSelect: () => {
           location.hash = `#project/${p.id}/${p.pending ? "report" : "knowledge"}`;
         },
-      };
-    });
-    if (activeProject) {
-      for (const path of knowledgePaths.filter((p) => p === "index.md" || !p.endsWith("/index.md")).slice(0, 12)) {
-        list.push({
-          id: `doc-${path}`,
-          group: "当前项目文档",
-          label: friendlyDocTitle(path, knowledge.files),
-          subtitle: path === "index.md" ? undefined : path,
-          icon: <BookOpen className="h-4 w-4" />,
-          onSelect: () => {
-            location.hash = `#project/${activeProject.id}/knowledge/${encodeURIComponent(path)}`;
-          },
-        });
-      }
+      });
     }
-    list.push(
-      {
-        id: "nav-setup",
-        group: "工具与设置",
-        label: "接入指南 · 连接本机 Codex",
-        icon: <Laptop className="h-4 w-4" />,
-        onSelect: () => {
-          location.hash = "#setup";
-        },
-      },
-      {
-        id: "act-password",
-        group: "工具与设置",
-        label: "修改登录密码",
-        icon: <KeyRound className="h-4 w-4" />,
-        onSelect: () => {
-          setPwCurrent("");
-          setPwNew("");
-          setPwError("");
-          setPwOpen(true);
-        },
-      },
-    );
-    return list;
-  }, [projects, activeProject, knowledgePaths, knowledge.files]);
+    return items;
+  }, [projects]);
 
-  const shellTitle =
+  const navItems = [
+    {
+      key: "projects",
+      label: "知识库",
+      href: "#projects",
+      icon: <BookOpen className="h-4 w-4" aria-hidden="true" />,
+      badge: totalPending || undefined,
+      ariaLabel: totalPending ? `知识库，${totalPending} 条待审批` : "知识库",
+    },
+    {
+      key: "setup",
+      label: "接入指南",
+      href: "#setup",
+      icon: <Laptop className="h-4 w-4" aria-hidden="true" />,
+    },
+  ];
+
+  const pageTitle =
     area === "setup"
       ? "接入指南"
       : area === "device"
         ? "授权本机 Gateway"
         : area === "account"
-          ? "账号设置"
+          ? "我的账号"
           : area === "project"
             ? activeProject
               ? projectName(activeProject.remote)
               : projectsLoaded
                 ? "项目访问受限"
                 : "加载中…"
-            : "项目知识";
+            : "项目知识库";
 
-  const showBack = area === "project";
-  const selectedNavKey = area === "project" || !area ? "projects" : area;
-  const isProjectsHome = area !== "setup" && area !== "device" && area !== "account" && area !== "project";
-  const accountInitial = account.email.trim().charAt(0).toUpperCase() || "U";
-
-  // 顶栏右侧主操作区整合（消除两层冗余头栏：项目列表放搜索、项目详情放视图切换 + 立即分析 + 专注阅读）
-  const desktopHeaderRight = isProjectsHome && projects.length > 0 ? (
-    <div className="relative hidden w-[230px] sm:block">
-      <Search
-        className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--dc-faint)]"
-        aria-hidden="true"
-      />
-      <input
-        type="search"
-        placeholder="筛选项目…"
-        value={projectFilter}
-        onChange={(e) => setProjectFilter(e.target.value)}
-        className="h-8 w-full rounded-[8px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] pl-8 pr-2.5 text-[12.5px] text-[var(--dc-ink)] transition-all placeholder:text-[var(--dc-faint)] focus:border-[var(--dc-accent)] focus:bg-[var(--dc-surface)] focus:shadow-[0_0_0_3px_var(--dc-accent-wash)]"
-      />
-    </div>
-  ) : area === "project" && activeProject ? (
-    <div className="flex flex-wrap items-center gap-2">
-      <nav
-        aria-label="项目视图"
-        className="inline-flex items-center gap-0.5 rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-wash)] p-0.5"
-      >
-        <a
-          href={`#project/${activeProject.id}/report`}
-          aria-current={isReportTab ? "page" : undefined}
-          className={`inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-[12.5px] no-underline transition-all ${
-            isReportTab
-              ? "bg-[var(--dc-surface)] font-semibold text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-              : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
-          }`}
-        >
-          <span>变更审批</span>
-          {activeProject.pending > 0 && (
-            <span className="rounded-full bg-[var(--dc-accent)] px-1.5 text-[10.5px] font-semibold tabular-nums text-white">
-              {activeProject.pending}
-            </span>
-          )}
-        </a>
-        <a
-          href={`#project/${activeProject.id}/knowledge`}
-          aria-current={!isReportTab ? "page" : undefined}
-          className={`rounded-[7px] px-2.5 py-1 text-[12.5px] no-underline transition-all ${
-            !isReportTab
-              ? "bg-[var(--dc-surface)] font-semibold text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-              : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
-          }`}
-        >
-          项目知识
-        </a>
-      </nav>
-
-      {canReview && (
-        <div ref={analyzeMenuRef} className="relative inline-flex items-stretch">
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={watchingAnalysis}
-            icon={<Play className="h-3 w-3" aria-hidden="true" />}
-            className="rounded-r-none border-r-white/15"
-            onClick={() => void triggerAnalyze()}
-          >
-            立即分析
-          </Button>
-          <button
-            type="button"
-            disabled={watchingAnalysis}
-            aria-label="更多分析方式"
-            aria-expanded={analyzeMenuOpen}
-            onClick={() => setAnalyzeMenuOpen((v) => !v)}
-            className="inline-flex items-center justify-center rounded-r-[8px] border border-l-0 border-[var(--dc-primary)] bg-[var(--dc-primary)] px-2 text-[var(--dc-surface)] transition-colors hover:bg-[var(--dc-primary-hover)] disabled:opacity-45 cursor-pointer"
-          >
-            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-
-          {analyzeMenuOpen && (
-            <div className="dc-animate-in absolute right-0 top-[calc(100%+6px)] z-30 w-44 rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-1 shadow-[0_14px_34px_-10px_rgba(15,23,42,0.2)]">
-              <button
-                type="button"
-                onClick={() => {
-                  setAnalyzeMenuOpen(false);
-                  applyQuickRange(24);
-                  setTimeError("");
-                  setTimeOpen(true);
-                }}
-                className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[12.5px] text-[var(--dc-ink)] transition-colors hover:bg-[var(--dc-wash)] cursor-pointer"
-              >
-                <CalendarClock className="h-3.5 w-3.5 text-[var(--dc-muted)]" aria-hidden="true" />
-                <span>按时间范围回顾…</span>
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {!isReportTab && canReview && (
-        <Button
-          size="sm"
-          variant="secondary"
-          className="hidden lg:inline-flex"
-          aria-label={desktopChatOpen ? "专注阅读" : "AI 助手"}
-          title={desktopChatOpen ? "收起右侧 AI 助手以专注阅读" : "展开右侧 AI 知识助手"}
-          icon={
-            desktopChatOpen ? (
-              <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <PanelRightOpen className="h-3.5 w-3.5" aria-hidden="true" />
-            )
-          }
-          onClick={() => setDesktopChatOpen((v) => !v)}
-        >
-          {desktopChatOpen ? "专注阅读" : "AI 助手"}
-        </Button>
-      )}
-    </div>
-  ) : null;
+  const activeNavKey = area === "project" || area === "device" ? "projects" : area;
+  const pendingEvents = knowledge.pending_events ?? activeProject?.pending_events ?? 0;
+  const pendingSessions = knowledge.pending_sessions ?? activeProject?.pending_sessions ?? 0;
+  const usedBytes = knowledge.bytes ?? activeProject?.knowledge_bytes ?? 0;
+  const limitBytes = knowledge.limit ?? activeProject?.knowledge_limit ?? 65536;
 
   return (
     <AppShell
-      productLabel="知识工作台"
-      activeKey={selectedNavKey}
+      productLabel="客户工作台"
+      navItems={navItems}
+      activeKey={activeNavKey}
+      title={pageTitle}
+      backHref={area === "project" ? "#projects" : null}
+      backLabel="返回知识库列表"
       commandItems={commandItems}
-      navItems={[
-        {
-          key: "projects",
-          label: "项目知识",
-          href: "#projects",
-          badge: totalPending || undefined,
-          ariaLabel: totalPending ? `项目知识，${totalPending} 条待审批` : "项目知识",
-          icon: <BookOpen className="h-[16px] w-[16px]" aria-hidden="true" />,
-        },
-        {
-          key: "setup",
-          label: "接入指南",
-          href: "#setup",
-          icon: <Laptop className="h-[16px] w-[16px]" aria-hidden="true" />,
-        },
-      ]}
       railFooter={
-        <div className="rounded-[11px] border border-[var(--dc-line)] bg-[var(--dc-surface)]/90 p-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-          <div className="flex items-center gap-2.5">
-            <span
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-[12px] font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-              style={{ background: "linear-gradient(135deg, #6366f1 0%, #3b82f6 100%)" }}
-            >
-              {accountInitial}
-            </span>
-            <span
-              id="identity"
-              title={account.email}
-              className="min-w-0 flex-1 truncate font-mono text-[11.5px] font-medium text-[var(--dc-ink)]"
-            >
-              {account.email}
-            </span>
-          </div>
-          <div className="mt-2.5 flex items-center justify-between border-t border-[var(--dc-line-subtle)] pt-2 text-[11.5px]">
-            <button
-              type="button"
-              onClick={() => {
-                setPwCurrent("");
-                setPwNew("");
-                setPwError("");
-                setPwOpen(true);
-              }}
-              className="inline-flex items-center gap-1 rounded-[5px] px-1 py-0.5 text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
-            >
-              <KeyRound className="h-3 w-3" aria-hidden="true" />
-              <span>改密码</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void onLogout()}
-              className="inline-flex items-center gap-1 rounded-[5px] px-1 py-0.5 text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-danger-wash)] hover:text-[var(--dc-danger)] cursor-pointer"
-            >
-              <LogOut className="h-3 w-3" aria-hidden="true" />
-              <span>退出</span>
-            </button>
-          </div>
-        </div>
-      }
-      title={shellTitle}
-      backHref={showBack ? "#projects" : null}
-      backLabel="返回项目列表"
-      headerRight={
-        <div className="flex items-center gap-2">
-          {desktopHeaderRight}
-          <div className="flex items-center gap-1 md:hidden">
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="修改密码"
-              icon={<KeyRound className="h-3.5 w-3.5" aria-hidden="true" />}
-              onClick={() => {
-                setPwCurrent("");
-                setPwNew("");
-                setPwError("");
-                setPwOpen(true);
-              }}
-            />
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="退出登录"
-              icon={<LogOut className="h-3.5 w-3.5" aria-hidden="true" />}
-              onClick={() => void onLogout()}
-            />
-          </div>
-        </div>
+        <AccountMenu
+          email={account.email}
+          items={[
+            {
+              key: "account",
+              label: "账号与密码",
+              icon: <User className="h-3.5 w-3.5 text-[var(--dc-muted)]" aria-hidden="true" />,
+              onSelect: () => {
+                location.hash = "#account";
+              },
+            },
+          ]}
+          onLogout={onLogout}
+        />
       }
     >
-      {/* 1. 接入指南 */}
+      {/* 接入指南 */}
       {area === "setup" && (
-        <div className="dc-animate-in mx-auto max-w-[760px] pt-2">
-          <div className="rounded-[16px] border border-[var(--dc-line)] bg-gradient-to-br from-[var(--dc-surface-subtle)] via-[var(--dc-surface)] to-[var(--dc-accent-wash)]/25 p-6 shadow-[0_2px_10px_-6px_rgba(15,23,42,0.08)]">
-            <div className="flex items-start gap-3.5">
-              <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]">
+        <section className="dc-animate-in mx-auto max-w-[760px] space-y-5">
+          <div className="rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-6 shadow-[0_1px_3px_rgba(15,23,42,0.03)]">
+            <div className="flex items-start gap-3">
+              <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]">
                 <Laptop className="h-5 w-5" aria-hidden="true" />
               </span>
               <div>
-                <h2 className="text-[16px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">
-                  连接本机 Codex
-                </h2>
-                <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
-                  复制下方提示词发给本机 Codex 完成安装与授权
+                <h2 className="text-[16px] font-semibold text-[var(--dc-ink)]">连接本机 Codex 与 Gateway</h2>
+                <p className="mt-1 text-[13.5px] text-[var(--dc-muted)]">
+                  在开发电脑的 Codex 中执行以下安装提示词，完成后到 Gateway 核对设备码并授权。需要整理知识库时，由准入审批人在工作台开启限时授权即可通过本机 Agent 直接整理。
                 </p>
               </div>
             </div>
-
             <textarea
               id="install-prompt"
               readOnly
-              rows={3}
+              rows={4}
               value={INSTALL_PROMPT}
-              onFocus={(e) => e.currentTarget.select()}
-              className="mt-4 w-full resize-none rounded-[11px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-4 py-3 font-mono text-[12.5px] leading-relaxed text-[var(--dc-ink)]"
+              className="mt-4 w-full rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--dc-ink-secondary)]"
             />
-
-            <div className="mt-4 flex flex-wrap items-center justify-end gap-2.5">
-              <a
-                href="http://127.0.0.1:17867/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--dc-ink)] no-underline transition-colors hover:bg-[var(--dc-surface-subtle)]"
-              >
-                <span>打开本机应用</span>
-                <ExternalLink className="h-3.5 w-3.5 text-[var(--dc-muted)]" aria-hidden="true" />
-              </a>
+            <div className="mt-4 flex flex-wrap items-center gap-2.5">
               <Button
                 variant="primary"
                 icon={copiedPrompt ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -677,260 +486,339 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                     await navigator.clipboard.writeText(INSTALL_PROMPT);
                     setCopiedPrompt(true);
                     notify("已复制安装提示词", "success");
-                    window.setTimeout(() => setCopiedPrompt(false), 2500);
+                    setTimeout(() => setCopiedPrompt(false), 2000);
                   } catch {
-                    notify("请手动复制文本框中的提示词");
+                    notify("请手动复制上方提示词", "info");
                   }
                 }}
               >
                 {copiedPrompt ? "已复制" : "复制提示词"}
               </Button>
+              <a
+                href="http://127.0.0.1:17867/"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-3.5 text-[13px] font-medium text-[var(--dc-ink-secondary)] no-underline hover:bg-[var(--dc-surface-subtle)]"
+              >
+                <span>打开本机 Gateway</span>
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              </a>
             </div>
           </div>
-        </div>
+        </section>
       )}
 
-      {/* 2. 设备码授权页 */}
+      {/* 设备授权 */}
       {area === "device" && (
-        <div className="dc-animate-in mx-auto max-w-[440px] pt-8">
-          <section className="rounded-[18px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-7 text-center shadow-[0_16px_40px_-20px_rgba(15,23,42,0.14)]">
+        <section className="dc-animate-in mx-auto max-w-[480px]">
+          <div className="rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-6 text-center shadow-[0_2px_12px_-4px_rgba(15,23,42,0.06)]">
             {pairedSuccess ? (
-              <>
-                <span className="mx-auto mb-3.5 inline-flex h-12 w-12 items-center justify-center rounded-full bg-[var(--dc-ok-wash)] text-[var(--dc-ok)]">
-                  <CheckCircle2 className="h-6 w-6" aria-hidden="true" />
-                </span>
-                <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">设备已授权</h2>
-                <p className="mt-1.5 text-[13px] text-[var(--dc-muted)]">
-                  授权已完成，可以切回本机应用窗口。
-                </p>
-              </>
+              <div className="space-y-3 py-4">
+                <CheckCircle2 className="mx-auto h-10 w-10 text-emerald-500" aria-hidden="true" />
+                <h2 className="text-[16px] font-semibold text-[var(--dc-ink)]">已授权本机 Gateway</h2>
+                <p className="text-[13px] text-[var(--dc-muted)]">可以关闭此页面，返回 Gateway 查看采集状态。</p>
+              </div>
             ) : (
-              <>
-                <span className="mx-auto mb-3.5 inline-flex h-12 w-12 items-center justify-center rounded-[14px] border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]">
-                  <ShieldCheck className="h-6 w-6" aria-hidden="true" />
-                </span>
-                <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">确认设备码</h2>
-                <div className="mx-auto my-5 w-fit rounded-[12px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-6 py-3 font-mono text-[24px] font-semibold tracking-[0.18em] text-[var(--dc-ink)]">
+              <div className="space-y-4">
+                <h2 className="text-[16px] font-semibold text-[var(--dc-ink)]">核对并确认设备码</h2>
+                <div className="rounded-[12px] border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)]/70 py-4 font-mono text-[26px] font-bold tracking-[0.2em] text-[var(--dc-accent)]">
                   {parts[1]}
                 </div>
-                <p className="text-[13px] leading-relaxed text-[var(--dc-muted)]">
-                  请核对本机应用显示的设备码，确认后将授权该电脑以当前账号同步项目知识。
+                <p className="text-[13px] text-[var(--dc-muted)]">
+                  请确认上方设备码与你本机 Gateway 显示一致，确认后这台设备将代表当前账号上报轨迹与检索知识。
                 </p>
-                <Button
-                  variant="primary"
-                  loading={pairingBusy}
-                  className="mt-6 h-10 w-full"
-                  onClick={() => void handlePairDevice()}
-                >
+                <Button variant="primary" loading={pairingBusy} onClick={() => void handlePairDevice()}>
                   确认授权
                 </Button>
-              </>
+              </div>
             )}
-          </section>
-        </div>
+          </div>
+        </section>
       )}
 
-      {/* 3. 兼容旧 #account 路由 */}
+      {/* 我的账号 */}
       {area === "account" && (
-        <div className="dc-animate-in max-w-[540px]">
-          <section className="overflow-hidden rounded-[15px] border border-[var(--dc-line)] bg-[var(--dc-surface)]">
-            <div className="flex items-center gap-4 border-b border-[var(--dc-line-subtle)] px-6 py-5">
-              <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]">
-                <User className="h-5 w-5" aria-hidden="true" />
+        <section className="dc-animate-in mx-auto max-w-[560px]">
+          <div className="rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-6">
+            <div className="flex items-center gap-3.5">
+              <span
+                className="inline-flex h-11 w-11 items-center justify-center rounded-[12px] text-[16px] font-semibold text-white"
+                style={{ background: "linear-gradient(135deg, #4f46e5 0%, #2563eb 100%)" }}
+              >
+                {account.email.trim().charAt(0).toUpperCase() || "U"}
               </span>
-              <div className="min-w-0">
-                <div className="truncate font-mono text-[14.5px] font-semibold text-[var(--dc-ink)]">
-                  {account.email}
-                </div>
-                <p className="mt-0.5 text-[12.5px] text-[var(--dc-muted)]">
-                  已开通 {projects.length} 个项目知识库
-                </p>
+              <div>
+                <div className="font-mono text-[14.5px] font-semibold text-[var(--dc-ink)]">{account.email}</div>
+                <div className="mt-0.5 text-[12.5px] text-[var(--dc-muted)]">客户工作台成员</div>
               </div>
             </div>
-            <div className="flex items-center justify-between gap-2.5 bg-[var(--dc-surface-subtle)] px-6 py-3.5">
-              <Button
-                variant="secondary"
-                icon={<KeyRound className="h-3.5 w-3.5" aria-hidden="true" />}
-                onClick={() => {
-                  setPwCurrent("");
-                  setPwNew("");
-                  setPwError("");
-                  setPwOpen(true);
-                }}
-              >
+            <div className="mt-5 flex flex-wrap gap-2.5 border-t border-[var(--dc-line-subtle)] pt-4">
+              <Button variant="secondary" onClick={() => setPwOpen(true)}>
                 修改密码
               </Button>
-              <Button
-                variant="ghost"
-                className="text-[var(--dc-danger)] hover:bg-[var(--dc-danger-wash)] hover:text-[var(--dc-danger)]"
-                icon={<LogOut className="h-3.5 w-3.5" aria-hidden="true" />}
-                onClick={() => void onLogout()}
-              >
+              <Button variant="ghost" icon={<LogOut className="h-3.5 w-3.5" />} onClick={() => void onLogout()}>
                 退出登录
               </Button>
             </div>
-          </section>
-        </div>
+          </div>
+        </section>
       )}
 
-      {/* 4. 现代 Bento 项目知识网格 */}
-      {isProjectsHome && (
-        <div className="dc-animate-in space-y-5">
-          {(totalPending > 0 || projects.length > 0) && (
-            <div className={`flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${totalPending === 0 ? "sm:hidden" : ""}`}>
-              {totalPending > 0 && (
-                <div className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-wash)] p-0.5 text-[12.5px]">
-                  <button
-                    type="button"
-                    onClick={() => setOnlyPending(false)}
-                    className={`rounded-[7px] px-2.5 py-1 font-medium transition-all cursor-pointer ${
-                      !onlyPending
-                        ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-xs"
-                        : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
-                    }`}
-                  >
-                    全部项目
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOnlyPending(true)}
-                    className={`inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-medium transition-all cursor-pointer ${
-                      onlyPending
-                        ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-xs"
-                        : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
-                    }`}
-                  >
-                    <span>待我审批</span>
-                    <span className="rounded-full bg-[var(--dc-accent)] px-1.5 text-[10.5px] font-semibold tabular-nums text-white">
-                      {totalPending}
-                    </span>
-                  </button>
-                </div>
-              )}
-
-              {projects.length > 0 && (
-                <div className="relative w-full sm:hidden">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--dc-faint)]"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    placeholder="筛选项目…"
-                    value={projectFilter}
-                    onChange={(e) => setProjectFilter(e.target.value)}
-                    className="h-9 w-full rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] pl-8 pr-3 text-[13px] text-[var(--dc-ink)] placeholder:text-[var(--dc-faint)] focus:border-[var(--dc-accent)] focus:bg-[var(--dc-surface)]"
-                  />
-                </div>
-              )}
+      {/* 项目列表 */}
+      {area === "projects" && (
+        <div className="dc-animate-in space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative min-w-[220px] flex-1 sm:max-w-[320px]">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--dc-faint)]"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                placeholder="筛选知识库…"
+                className="h-9 w-full rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface)] pl-8.5 pr-3 text-[13px] text-[var(--dc-ink)] placeholder:text-[var(--dc-faint)] focus:border-[var(--dc-accent)]"
+              />
             </div>
-          )}
+
+            {totalPending > 0 && (
+              <button
+                type="button"
+                onClick={() => setOnlyPending((v) => !v)}
+                className={`inline-flex h-9 items-center gap-1.5 rounded-[9px] border px-3 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                  onlyPending
+                    ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]"
+                    : "border-[var(--dc-line)] bg-[var(--dc-surface)] text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>只看待审批（{totalPending}）</span>
+              </button>
+            )}
+          </div>
 
           {!projectsLoaded ? (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {[0, 1, 2].map((i) => (
-                <div key={i} className="h-[126px] animate-pulse rounded-[14px] bg-[var(--dc-wash)]" />
-              ))}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="h-28 animate-pulse rounded-[14px] bg-[var(--dc-wash)]" />
+              <div className="h-28 animate-pulse rounded-[14px] bg-[var(--dc-wash)]" />
             </div>
           ) : filteredProjects.length ? (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {filteredProjects.map((p) => {
-                const { title, group } = splitProjectName(p.remote);
-                const isEnv = p.remote === "@environment";
-                const dest = `#project/${p.id}/${p.pending ? "report" : "knowledge"}`;
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              {filteredProjects.map((item) => {
+                const { title, group } = splitProjectName(item.remote);
+                const isEnv = item.remote === "@environment";
+                const ratio = Math.min(100, Math.round((item.knowledge_bytes / item.knowledge_limit) * 100));
                 return (
                   <a
-                    key={p.id}
-                    href={dest}
-                    aria-label={`${projectName(p.remote)}${p.pending ? `，${p.pending} 条待审批` : ""}`}
-                    className={`group relative flex flex-col justify-between overflow-hidden rounded-[14px] border p-5 no-underline transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[0_12px_28px_-14px_rgba(15,23,42,0.16)] ${
-                      p.pending > 0
-                        ? "border-[var(--dc-accent-line)] bg-gradient-to-br from-[var(--dc-accent-wash)]/45 via-[var(--dc-surface)] to-[var(--dc-surface)]"
-                        : "border-[var(--dc-line)] bg-[var(--dc-surface)] hover:border-[var(--dc-line-strong)]"
-                    }`}
+                    key={item.id}
+                    href={`#project/${item.id}/${item.pending ? "report" : "knowledge"}`}
+                    aria-label={`${projectName(item.remote)}${item.pending ? `，${item.pending} 条待审批` : ""}`}
+                    className="group flex flex-col justify-between gap-3 rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-4 no-underline transition-all hover:border-[var(--dc-accent-line)] hover:shadow-[0_4px_16px_-8px_rgba(79,70,229,0.2)]"
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-3">
                         <span
-                          className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border transition-colors ${
+                          className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] border transition-colors ${
                             isEnv
                               ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]"
                               : "border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] text-[var(--dc-muted)] group-hover:border-[var(--dc-accent-line)] group-hover:bg-[var(--dc-accent-wash)] group-hover:text-[var(--dc-accent)]"
                           }`}
                         >
-                          {isEnv ? <Globe className="h-4 w-4" aria-hidden="true" /> : <BookOpen className="h-4 w-4" aria-hidden="true" />}
+                          {isEnv ? <Globe className="h-4.5 w-4.5" /> : <BookOpen className="h-4.5 w-4.5" />}
                         </span>
-                        <ChevronRight
-                          className="h-4 w-4 text-[var(--dc-faint)] transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--dc-ink)]"
-                          aria-hidden="true"
-                        />
+                        <div className="min-w-0">
+                          <div className="truncate text-[14.5px] font-semibold text-[var(--dc-ink)] group-hover:text-[var(--dc-accent)]">
+                            {title}
+                          </div>
+                          {group && (
+                            <div className="truncate font-mono text-[11.5px] text-[var(--dc-muted)]">{group}</div>
+                          )}
+                        </div>
                       </div>
-
-                      <div className="mt-3.5">
-                        <h3 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-[var(--dc-ink)] group-hover:text-[var(--dc-accent)]">
-                          {title}
-                        </h3>
-                        <p className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--dc-muted)]">
-                          {group || "组织共享知识"}
-                        </p>
-                      </div>
+                      <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-[var(--dc-faint)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--dc-accent)]" />
                     </div>
 
-                    <div className="mt-4 flex items-center justify-between gap-2 pt-2">
-                      <Badge tone={p.access === "approve" ? "accent" : p.access === "review" ? "success" : "neutral"}>
-                        {ACCESS_LABELS[p.access]}
-                      </Badge>
-                      {p.pending > 0 && (
-                        <Badge tone="accent" dot>
-                          {p.pending} 条待审批
-                        </Badge>
-                      )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--dc-line-subtle)] pt-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {item.pending > 0 && <Badge tone="accent" dot>{item.pending} 条待审批</Badge>}
+                        {item.can_approve && item.pending_events > 0 && (
+                          <Badge tone="neutral">
+                            {item.pending_sessions} 场会话 · {item.pending_events} 条待分析
+                          </Badge>
+                        )}
+                        {item.active_grant && (
+                          <Badge tone="warning" dot>
+                            整理授权中
+                          </Badge>
+                        )}
+                        {!item.can_approve && <Badge tone="neutral">{ACCESS_LABELS[item.access]}</Badge>}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <div className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--dc-wash)]">
+                          <div
+                            className={`h-full rounded-full ${
+                              ratio >= 95 ? "bg-rose-500" : ratio >= 80 ? "bg-amber-500" : "bg-[var(--dc-accent)]"
+                            }`}
+                            style={{ width: `${ratio}%` }}
+                          />
+                        </div>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
+                          {formatBytes(item.knowledge_bytes)}
+                        </span>
+                      </div>
                     </div>
                   </a>
                 );
               })}
             </div>
           ) : (
-            <div className="rounded-[14px] border border-dashed border-[var(--dc-line-strong)] bg-[var(--dc-surface-subtle)] px-6 py-14 text-center">
-              <p className="text-[14.5px] font-semibold text-[var(--dc-ink)]">
-                {projects.length ? "没有匹配的项目" : "还没有关联的项目知识库"}
-              </p>
-              <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
-                {projects.length ? "换个关键词试试" : "请先前往「接入指南」在开发电脑上配置本机应用与 Codex 插件。"}
-              </p>
+            <div className="rounded-[14px] border border-dashed border-[var(--dc-line-strong)] bg-[var(--dc-surface-subtle)] px-6 py-12 text-center text-[13.5px] text-[var(--dc-muted)]">
+              还没有关联项目。请先在「接入指南」配置本机 Gateway 与 Codex 插件。
             </div>
           )}
         </div>
       )}
 
-      {/* 5. 项目详情（变更审批 / 项目知识） */}
+      {/* 项目详情（纯只读知识页 + Yes/No 审批页） */}
       {area === "project" && (
-        <div>
-          {!activeProject && projectsLoaded ? (
-            <section
-              role="status"
-              className="rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-6"
-            >
-              <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">暂无项目访问权限</h2>
-              <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
-                此项目不存在或当前账号没有访问权限，请联系平台管理员。
-              </p>
-            </section>
-          ) : activeProject ? (
-            <div className="space-y-4">
-              {watchingAnalysis && (
-                <p
-                  id="analysis-status"
-                  role="status"
-                  className="inline-flex items-center gap-2 rounded-[10px] border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--dc-accent)]"
-                >
-                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-                  <span>正在分析近期开发记录，完成后会自动打开待审批的知识变更。</span>
+        <div className="dc-animate-in space-y-4">
+          {!activeProject ? (
+            projectsLoaded ? (
+              <section
+                role="status"
+                className="rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-6 text-center"
+              >
+                <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">暂无项目访问权限</h2>
+                <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
+                  此项目不存在或当前账号没有访问权限。请联系平台管理员。
                 </p>
+              </section>
+            ) : (
+              <div className="h-64 animate-pulse rounded-[14px] bg-[var(--dc-wash)]" />
+            )
+          ) : (
+            <>
+              {/* 顶部操作与可视化状态栏 */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <nav
+                  aria-label="项目视图"
+                  className="inline-flex items-center gap-1 rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-1"
+                >
+                  <a
+                    href={`#project/${activeProject.id}/knowledge`}
+                    aria-current={!isReportTab ? "page" : undefined}
+                    className={`rounded-[7px] px-3.5 py-1.5 text-[13px] font-medium no-underline transition-all ${
+                      !isReportTab
+                        ? "bg-[var(--dc-surface)] font-semibold text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+                        : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
+                    }`}
+                  >
+                    项目知识
+                  </a>
+                  {canApprove && (
+                    <a
+                      href={`#project/${activeProject.id}/report`}
+                      aria-current={isReportTab ? "page" : undefined}
+                      className={`inline-flex items-center gap-1.5 rounded-[7px] px-3.5 py-1.5 text-[13px] font-medium no-underline transition-all ${
+                        isReportTab
+                          ? "bg-[var(--dc-surface)] font-semibold text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+                          : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
+                      }`}
+                    >
+                      <span>变更审批</span>
+                      {activeProject.pending > 0 && (
+                        <span className="rounded-full bg-[var(--dc-accent)] px-1.5 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-white">
+                          {activeProject.pending}
+                        </span>
+                      )}
+                    </a>
+                  )}
+                </nav>
+
+                {canApprove && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* 限时 Agent 整理授权状态胶囊 / 按钮 */}
+                    {activeGrant ? (
+                      <div className="inline-flex items-center gap-2 rounded-[9px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)] px-3 py-1.5 text-[12px] text-[var(--dc-warning)]">
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" aria-hidden="true" />
+                        <span className="font-medium">
+                          整理授权 · <span className="font-mono">{activeGrant.account_email}</span>
+                        </span>
+                        <span className="rounded bg-white/75 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
+                          {formatCountdown(activeGrant.expires_at, nowMs)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={revokingGrant}
+                          onClick={() => void handleRevokeGrant()}
+                          className="inline-flex items-center gap-1 rounded-[6px] bg-white/80 px-2 py-0.5 text-[11.5px] font-semibold text-[var(--dc-danger)] transition-colors hover:bg-white cursor-pointer"
+                        >
+                          <XCircle className="h-3 w-3" aria-hidden="true" />
+                          <span>收回</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<KeyRound className="h-3.5 w-3.5" aria-hidden="true" />}
+                        onClick={() => setGrantModalOpen(true)}
+                      >
+                        临时授权整理
+                      </Button>
+                    )}
+
+                    {/* 可视化待分析水位 + 立即分析按钮 */}
+                    <div className="inline-flex items-center gap-2 rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-1 pl-3">
+                      <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--dc-muted)] tabular-nums">
+                        <Activity className="h-3.5 w-3.5 text-[var(--dc-accent)]" aria-hidden="true" />
+                        {pendingEvents > 0 ? (
+                          <span>
+                            <strong className="font-semibold text-[var(--dc-ink)]">{pendingSessions}</strong> 场新会话 ·{" "}
+                            <strong className="font-semibold text-[var(--dc-ink)]">{pendingEvents}</strong> 条待分析
+                          </span>
+                        ) : (
+                          <span>已是最新</span>
+                        )}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Play className="h-3 w-3" aria-hidden="true" />}
+                        disabled={pendingEvents === 0 || Boolean(analysisProgress)}
+                        loading={Boolean(analysisProgress)}
+                        onClick={() => void triggerAnalyze()}
+                      >
+                        立即分析
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 实时分析阶段进度条 */}
+              {analysisProgress && <AnalysisProgressBar state={analysisProgress} />}
+
+              {/* 只读成员说明 */}
+              {!canApprove && !isReportTab && (
+                <div className="flex items-center justify-between gap-2 rounded-[11px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-4 py-2.5 text-[12.5px] text-[var(--dc-muted)]">
+                  <span className="inline-flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-[var(--dc-faint)]" aria-hidden="true" />
+                    <span>当前为只读预览权限。如需整理知识库，请由准入审批人开启限时 Agent 整理授权。</span>
+                  </span>
+                  {activeGrant && activeGrant.account_id === account.id && (
+                    <Badge tone="warning" dot>
+                      你当前拥有临时整理权限（剩余 {formatCountdown(activeGrant.expires_at, nowMs)}）
+                    </Badge>
+                  )}
+                </div>
               )}
 
+              {/* 主内容区 */}
               {isReportTab ? (
-                canReview ? (
+                canApprove ? (
                   <ApprovalView
                     project={activeProject}
                     requestedRunId={parts[3] || null}
@@ -944,153 +832,47 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                 ) : (
                   <section
                     role="status"
-                    className="rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-6"
+                    className="rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-6 text-center"
                   >
-                    <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">暂无变更审阅权限</h2>
+                    <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">需要准入审批权限</h2>
                     <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
-                      查看知识变更与审阅依据需要审阅权限，请联系平台管理员开通。
+                      你的账号只能阅读已发布知识。查看变更报告与审批需要「准入审批」权限。
                     </p>
                   </section>
                 )
+              ) : projectLoading ? (
+                <div className="h-[520px] animate-pulse rounded-[14px] bg-[var(--dc-wash)]" />
               ) : (
-                <div className="space-y-3.5">
-                  {canReview && (
-                    <div className="flex rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-wash)] p-1 lg:hidden">
-                      <button
-                        type="button"
-                        onClick={() => setMobilePane("doc")}
-                        className={`flex-1 rounded-[6px] py-1.5 text-[12.5px] font-medium cursor-pointer ${
-                          mobilePane === "doc"
-                            ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-xs"
-                            : "text-[var(--dc-muted)]"
-                        }`}
-                      >
-                        知识文档
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setMobilePane("chat")}
-                        className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-[6px] py-1.5 text-[12.5px] font-medium cursor-pointer ${
-                          mobilePane === "chat"
-                            ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-xs"
-                            : "text-[var(--dc-muted)]"
-                        }`}
-                      >
-                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                        AI 知识助手
-                      </button>
-                    </div>
-                  )}
-
-                  {projectLoading && Object.keys(knowledge.files).length === 0 ? (
-                    <div className="h-[500px] animate-pulse rounded-[13px] bg-[var(--dc-wash)]" />
-                  ) : (
-                    <div
-                      className={`grid grid-cols-1 items-stretch gap-4 ${
-                        canReview && desktopChatOpen ? "lg:grid-cols-[minmax(0,1fr)_316px]" : ""
-                      }`}
-                    >
-                      <div className={canReview && mobilePane === "chat" ? "hidden lg:flex lg:flex-col" : "flex min-w-0 flex-col"}>
-                        <LibraryReader
-                          paths={knowledgePaths}
-                          activePath={activeFile}
-                          files={knowledge.files}
-                          baseHash={`#project/${activeProject.id}/knowledge`}
-                          articleId="preview"
-                        />
-                      </div>
-
-                      {canReview && (
-                        <div
-                          className={`${mobilePane === "doc" ? "hidden" : "flex flex-col"} ${
-                            desktopChatOpen ? "lg:flex lg:flex-col" : "lg:hidden"
-                          } min-w-0`}
-                        >
-                          <AgentChatPanel
-                            projectId={activeProject.id}
-                            activeFile={activeFile}
-                            activeTitle={friendlyDocTitle(activeFile, knowledge.files)}
-                            turns={chatTurns}
-                            busy={watchingChat}
-                            onSend={handleSendChat}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+                <LibraryReader
+                  paths={knowledgePaths}
+                  activePath={activeDocPath}
+                  files={knowledge.files}
+                  baseHash={`#project/${activeProject.id}/knowledge`}
+                  articleId="knowledge-preview"
+                  bytes={usedBytes}
+                  limit={limitBytes}
+                  projectId={activeProject.id}
+                />
               )}
-            </div>
-          ) : null}
+
+              {/* 限时 Agent 整理授权弹窗 */}
+              {canApprove && (
+                <WriteGrantModal
+                  open={grantModalOpen}
+                  projectId={activeProject.id}
+                  projectTitle={projectName(activeProject.remote)}
+                  currentAccountId={account.id}
+                  onClose={() => setGrantModalOpen(false)}
+                  onGranted={async () => {
+                    notify("已开启限时 Agent 整理授权", "success");
+                    setRefreshTick((t) => t + 1);
+                  }}
+                />
+              )}
+            </>
+          )}
         </div>
       )}
-
-      {/* 按时间回顾分析弹窗 */}
-      <Modal
-        open={timeOpen}
-        title="按时间范围回顾"
-        subtitle={activeProject ? projectName(activeProject.remote) : undefined}
-        busy={timeBusy}
-        onClose={() => setTimeOpen(false)}
-        footer={
-          <>
-            <Button variant="secondary" disabled={timeBusy} onClick={() => setTimeOpen(false)}>
-              取消
-            </Button>
-            <Button type="submit" form="time-analyze-form" variant="primary" loading={timeBusy}>
-              开始分析
-            </Button>
-          </>
-        }
-      >
-        <form id="time-analyze-form" onSubmit={submitTimeAnalyze} className="space-y-4">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[12px] text-[var(--dc-muted)]">快捷范围：</span>
-            {[
-              { label: "近 24 小时", hours: 24 },
-              { label: "近 7 天", hours: 24 * 7 },
-              { label: "近 30 天", hours: 24 * 30 },
-            ].map((preset) => (
-              <button
-                key={preset.hours}
-                type="button"
-                onClick={() => applyQuickRange(preset.hours)}
-                className="rounded-[7px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-2.5 py-1 text-[12px] text-[var(--dc-ink-secondary)] transition-colors hover:border-[var(--dc-accent-line)] hover:text-[var(--dc-accent)] cursor-pointer"
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-
-          <label className="block text-[13px] font-semibold text-[var(--dc-ink)]">
-            开始时间（含）
-            <input
-              type="datetime-local"
-              required
-              autoFocus
-              value={timeFrom}
-              onChange={(e) => setTimeFrom(e.target.value)}
-              className="mt-1.5 h-10 w-full rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-3 text-[13.5px] font-normal text-[var(--dc-ink)] focus:border-[var(--dc-accent)] focus:bg-[var(--dc-surface)]"
-            />
-          </label>
-          <label className="block text-[13px] font-semibold text-[var(--dc-ink)]">
-            结束时间（不含）
-            <input
-              type="datetime-local"
-              required
-              value={timeTo}
-              onChange={(e) => setTimeTo(e.target.value)}
-              className="mt-1.5 h-10 w-full rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-3 text-[13.5px] font-normal text-[var(--dc-ink)] focus:border-[var(--dc-accent)] focus:bg-[var(--dc-surface)]"
-            />
-          </label>
-          <p className="text-[12px] text-[var(--dc-muted)]">仅回顾所选时间段，不影响日常分析。</p>
-          {timeError && (
-            <p role="alert" className="text-[13px] text-[var(--dc-danger)]">
-              {timeError}
-            </p>
-          )}
-        </form>
-      </Modal>
 
       {/* 修改密码弹窗 */}
       <Modal
@@ -1103,41 +885,36 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
             <Button variant="secondary" disabled={pwBusy} onClick={() => setPwOpen(false)}>
               取消
             </Button>
-            <Button type="submit" form="change-password-form" variant="primary" loading={pwBusy}>
-              保存新密码
+            <Button type="submit" form="pw-form" variant="primary" loading={pwBusy}>
+              保存密码
             </Button>
           </>
         }
       >
-        <form id="change-password-form" onSubmit={handleChangePassword} className="space-y-4">
+        <form id="pw-form" onSubmit={handleChangePassword} className="space-y-3">
           <label className="block text-[13px] font-semibold text-[var(--dc-ink)]">
             当前密码
             <input
               type="password"
               required
-              autoFocus
-              autoComplete="current-password"
               value={pwCurrent}
               onChange={(e) => setPwCurrent(e.target.value)}
-              className="mt-1.5 h-10 w-full rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-3 text-[13.5px] font-normal text-[var(--dc-ink)] focus:border-[var(--dc-accent)] focus:bg-[var(--dc-surface)]"
+              className="mt-1.5 h-9 w-full rounded-[8px] border border-[var(--dc-line-strong)] bg-[var(--dc-surface)] px-3 text-[13px]"
             />
           </label>
           <label className="block text-[13px] font-semibold text-[var(--dc-ink)]">
-            新密码
+            新密码（至少 8 位）
             <input
               type="password"
               required
               minLength={8}
-              maxLength={512}
-              autoComplete="new-password"
-              placeholder="至少 8 位"
               value={pwNew}
               onChange={(e) => setPwNew(e.target.value)}
-              className="mt-1.5 h-10 w-full rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-3 text-[13.5px] font-normal text-[var(--dc-ink)] focus:border-[var(--dc-accent)] focus:bg-[var(--dc-surface)]"
+              className="mt-1.5 h-9 w-full rounded-[8px] border border-[var(--dc-line-strong)] bg-[var(--dc-surface)] px-3 text-[13px]"
             />
           </label>
           {pwError && (
-            <p role="alert" className="text-[13px] text-[var(--dc-danger)]">
+            <p role="alert" className="text-[12.5px] text-[var(--dc-danger)]">
               {pwError}
             </p>
           )}

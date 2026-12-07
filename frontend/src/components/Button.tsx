@@ -12,16 +12,15 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const variantClasses: Record<Variant, string> = {
-  primary:
-    "bg-[var(--dc-primary)] text-[var(--dc-surface)] border border-[var(--dc-primary)] hover:bg-[var(--dc-primary-hover)] hover:border-[var(--dc-primary-hover)] shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(15,23,42,0.14)] active:scale-[0.985]",
+  primary: "dc-btn-primary active:scale-[0.988]",
   accent:
-    "bg-[var(--dc-accent)] text-white border border-[var(--dc-accent)] hover:bg-[var(--dc-accent-hover)] hover:border-[var(--dc-accent-hover)] shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_1px_3px_rgba(67,83,255,0.28)] active:scale-[0.985]",
+    "bg-[linear-gradient(180deg,#5b54f0_0%,#463dd8_100%)] text-white border border-[#4338ca] hover:brightness-105 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_3px_rgba(67,56,202,0.28)] active:scale-[0.988]",
   secondary:
-    "bg-[var(--dc-surface)] text-[var(--dc-ink)] border border-[var(--dc-line)] hover:bg-[var(--dc-surface-subtle)] hover:border-[var(--dc-line-strong)] shadow-[0_1px_2px_rgba(15,23,42,0.03)] active:scale-[0.99]",
+    "bg-[var(--dc-surface)] text-[var(--dc-ink)] border border-[var(--dc-line)] hover:bg-[var(--dc-surface-subtle)] hover:border-[var(--dc-line-strong)] shadow-[inset_0_1px_0_var(--dc-specular),0_1px_2px_rgba(15,23,42,0.04)] active:scale-[0.99]",
   ghost:
     "bg-transparent text-[var(--dc-muted)] border border-transparent hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)]",
   danger:
-    "bg-[var(--dc-danger)] text-white border border-[var(--dc-danger)] hover:brightness-95 shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_1px_2px_rgba(160,20,50,0.2)] active:scale-[0.985]",
+    "bg-[linear-gradient(180deg,#d82b4c_0%,#bc1e3d_100%)] text-white border border-[#b41c3a] hover:brightness-95 shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_1px_2px_rgba(160,20,50,0.22)] active:scale-[0.988]",
 };
 
 const sizeClasses: Record<Size, string> = {
