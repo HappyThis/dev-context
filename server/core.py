@@ -315,17 +315,26 @@ def coverage(c, project):
 
 
 def pending_trace_stats(c, project):
+    watermark = int(project["cursor"] or 0)
+    current_run = project.get("current_run")
+    if current_run:
+        ready = c.execute(
+            "SELECT end_seq FROM runs WHERE id=%s AND status='ready'",
+            (current_run,),
+        ).fetchone()
+        if ready and ready["end_seq"] is not None:
+            watermark = max(watermark, int(ready["end_seq"]))
     if project["remote"] == "@environment":
         row = c.execute(
             """SELECT count(*) AS events, count(DISTINCT session_id) AS sessions
                FROM events WHERE org=%s AND seq>%s""",
-            (project["org"], project["cursor"]),
+            (project["org"], watermark),
         ).fetchone()
     else:
         row = c.execute(
             """SELECT count(*) AS events, count(DISTINCT e.session_id) AS sessions
                FROM events e JOIN event_projects ep ON ep.seq=e.seq
                WHERE ep.project=%s AND e.seq>%s""",
-            (project["id"], project["cursor"]),
+            (project["id"], watermark),
         ).fetchone()
     return {"events": int(row["events"]), "sessions": int(row["sessions"])}

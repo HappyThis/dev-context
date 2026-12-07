@@ -452,11 +452,93 @@ def test_approve_while_new_evidence_is_being_analyzed(client):
     assign_reviewer(cl, admin, org, project, u)
     path = f"/api/projects/{project}/analyze"
     r = post(path).json()["id"]
-    worker.once(lambda _: report())
+    worker.once(
+        lambda _: report(
+            {
+                "path": "decisions/fact.md",
+                "action": "add",
+                "title": "Fact",
+                "reason": "External decision",
+                "non_code_context": "External constraint not present in code.",
+                "markdown": "# Fact\n\nfact\n",
+                "evidence_seq": first,
+                "quote": "fact",
+            }
+        )
+    )
     last = post("/api/traces", dict(payload, event_id="2")).json()["seq"]
     stale = post(path).json()["id"]
-    post("/api/runs/" + r + "/approve", decision()).raise_for_status()
+    post("/api/runs/" + r + "/approve", decision(True)).raise_for_status()
     assert cl.get("/api/runs/" + stale, headers=u).json()["status"] == "superseded"
     with core.connect() as c:
         run = c.execute("SELECT * FROM runs WHERE project=%s AND status='queued'", (project,)).fetchone()
         assert run["start_seq"] == first and run["end_seq"] == last
+
+
+def test_zero_suggestion_run_auto_advances_cursor_and_ready_watermark(client):
+    cl = client
+    admin = auth(cl, "admin@localhost", "integration-password")
+    org, u = tenant(cl, admin, "zero")
+    base = {
+        "remotes": ["git@example.test:demo/clean.git"],
+        "kind": "UserPromptSubmit",
+        "session_id": "s-zero",
+        "body": {"prompt": "仅本地调试日志，无仓库外事实"},
+        "occurred_at": "2026-12-07T12:00:00Z",
+    }
+    cl.post("/api/traces", headers=u, json=dict(base, event_id="z1")).raise_for_status()
+    second = cl.post("/api/traces", headers=u, json=dict(base, event_id="z2")).json()["seq"]
+    project = next(p["id"] for p in cl.get("/api/projects", headers=u).json() if p["remote"] != "@environment")
+    assign_reviewer(cl, admin, org, project, u)
+
+    run_id = cl.post(f"/api/projects/{project}/analyze", headers=u).json()["id"]
+    worker.once(lambda _: {"message": "", "report_summary": "本窗口无符合严格准入的新知识。", "suggestions": []})
+
+    rep = cl.get(f"/api/runs/{run_id}", headers=u).json()
+    assert rep["status"] == "approved"
+    assert rep["suggestions"] == []
+    assert rep["decisions"] == []
+    proj = next(p for p in cl.get("/api/projects", headers=u).json() if p["id"] == project)
+    assert proj["pending"] == 0
+    assert proj["pending_events"] == 0
+    assert proj["pending_sessions"] == 0
+    with core.connect() as c:
+        row = c.execute("SELECT cursor FROM projects WHERE id=%s", (project,)).fetchone()
+        assert row["cursor"] == second
+
+    # New trace produces a ready run: already-covered events are no longer counted as pending_events
+    third = cl.post(
+        "/api/traces",
+        headers=u,
+        json=dict(base, event_id="z3", body={"prompt": "Production domain is prod.clean.test"}),
+    ).json()["seq"]
+    run2 = cl.post(f"/api/projects/{project}/analyze", headers=u).json()["id"]
+    worker.once(
+        lambda _: {
+            "message": "",
+            "report_summary": "新增生产域名约定。",
+            "suggestions": [
+                {
+                    "path": "deployment/prod.md",
+                    "action": "add",
+                    "title": "生产域名",
+                    "reason": "记录外部生产域名",
+                    "non_code_context": "外部部署域名无法从仓库代码获知。",
+                    "markdown": "# 生产域名\n\n域名：`prod.clean.test`\n",
+                    "evidence_seq": third,
+                    "quote": "prod.clean.test",
+                }
+            ],
+        }
+    )
+    assert cl.get(f"/api/runs/{run2}", headers=u).json()["status"] == "ready"
+    proj_ready = next(p for p in cl.get("/api/projects", headers=u).json() if p["id"] == project)
+    assert proj_ready["pending"] == 1
+    assert proj_ready["pending_events"] == 0
+
+    # A trace arriving AFTER the ready run IS counted as 1 new pending event
+    cl.post("/api/traces", headers=u, json=dict(base, event_id="z4", session_id="s-next")).raise_for_status()
+    proj_after = next(p for p in cl.get("/api/projects", headers=u).json() if p["id"] == project)
+    assert proj_after["pending_events"] == 1
+    assert proj_after["pending_sessions"] == 1
+

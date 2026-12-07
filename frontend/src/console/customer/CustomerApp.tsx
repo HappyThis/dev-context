@@ -227,13 +227,14 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
         try {
           const run = await apiFetch<AnalysisRun>(`/runs/${runId}`, "GET", undefined, "customer");
           if (currentProjectRef.current !== expectedProject) return;
-          if (run.status === "ready") {
+          if (run.status === "ready" || run.status === "approved") {
             await loadProjects();
             const count = run.suggestions?.length ?? 0;
             notify(
               count > 0 ? `分析完成，生成 ${count} 条待审批建议` : "分析完成，未发现需要新增的仓库外知识",
               "success",
             );
+            setRefreshTick((t) => t + 1);
             location.hash = `#project/${expectedProject}/report/${run.id}`;
             return;
           }
@@ -770,17 +771,20 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                       </Button>
                     )}
 
-                    {/* 可视化待分析水位 + 立即分析按钮 */}
-                    <div className="inline-flex items-center gap-2 rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-1 pl-3">
+                    {/* 清爽单行待分析水位 + 立即分析按钮（去掉双层嵌套胶囊） */}
+                    <div className="flex items-center gap-2.5 pl-1">
                       <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--dc-muted)] tabular-nums">
-                        <Activity className="h-3.5 w-3.5 text-[var(--dc-accent)]" aria-hidden="true" />
+                        <Activity
+                          className={`h-3.5 w-3.5 ${pendingEvents > 0 ? "text-[var(--dc-accent)]" : "text-[var(--dc-faint)]"}`}
+                          aria-hidden="true"
+                        />
                         {pendingEvents > 0 ? (
                           <span>
                             <strong className="font-semibold text-[var(--dc-ink)]">{pendingSessions}</strong> 场新会话 ·{" "}
                             <strong className="font-semibold text-[var(--dc-ink)]">{pendingEvents}</strong> 条待分析
                           </span>
                         ) : (
-                          <span>已是最新</span>
+                          <span>暂无新轨迹</span>
                         )}
                       </span>
                       <Button

@@ -106,23 +106,43 @@ def once(analyzer=analyze):
             if not running:
                 return True
             if run["generation"] == project["generation"] and run["baseline"] == project["head"]:
-                status = "ready"
                 if project["current_run"] and project["current_run"] != run["id"]:
                     db.execute(
                         "UPDATE runs SET status='superseded' WHERE id=%s AND status='ready'",
                         (project["current_run"],),
                     )
-                db.execute(
-                    "UPDATE projects SET current_run=%s WHERE id=%s",
-                    (run["id"], project["id"]),
-                )
+                if not suggestions:
+                    # 无符合准入标准的新知识：自动完结并推进分析游标，免去无意义的人工确认
+                    status = "approved"
+                    next_cursor = max(int(project["cursor"] or 0), int(run["end_seq"] or 0))
+                    db.execute(
+                        "UPDATE projects SET current_run=%s,cursor=%s WHERE id=%s",
+                        (run["id"], next_cursor, project["id"]),
+                    )
+                    db.execute(
+                        """UPDATE runs SET status='approved',report_summary=%s,suggestions=%s,
+                                          decisions='[]'::jsonb,published_head=%s,finished=now()
+                           WHERE id=%s AND status='running'""",
+                        (result.report_summary, Jsonb(suggestions), project["head"], run["id"]),
+                    )
+                else:
+                    status = "ready"
+                    db.execute(
+                        "UPDATE projects SET current_run=%s WHERE id=%s",
+                        (run["id"], project["id"]),
+                    )
+                    db.execute(
+                        """UPDATE runs SET status='ready',report_summary=%s,suggestions=%s,finished=now()
+                           WHERE id=%s AND status='running'""",
+                        (result.report_summary, Jsonb(suggestions), run["id"]),
+                    )
             else:
                 status = "superseded"
-            db.execute(
-                """UPDATE runs SET status=%s,report_summary=%s,suggestions=%s,finished=now()
-                   WHERE id=%s AND status='running'""",
-                (status, result.report_summary, Jsonb(suggestions), run["id"]),
-            )
+                db.execute(
+                    """UPDATE runs SET status='superseded',report_summary=%s,suggestions=%s,finished=now()
+                       WHERE id=%s AND status='running'""",
+                    (result.report_summary, Jsonb(suggestions), run["id"]),
+                )
             db.execute(
                 "INSERT INTO run_events(run,body) VALUES(%s,%s)",
                 (run["id"], Jsonb({"type": "agent." + status, "suggestions": len(suggestions)})),

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -242,17 +243,28 @@ export function ApprovalView({
     );
   }
 
+  const isNoopReport = Boolean(
+    report && items.length === 0 && (report.status === "approved" || report.status === "ready"),
+  );
+  const coveredCount = report ? Math.max(0, report.end_seq - report.start_seq) : 0;
+
   return (
-    <div className="space-y-4 pb-20">
-      {/* 状态与摘要横幅 */}
-      <section className="rounded-[14px] border border-[var(--dc-line)] bg-gradient-to-b from-[var(--dc-surface-subtle)] to-[var(--dc-surface)] px-4 py-4 sm:px-5">
+    <div className="mx-auto max-w-[960px] space-y-4 pb-20">
+      {/* 状态与摘要卡片 */}
+      <section className="dc-elevated-card px-5 py-4.5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-          <div className="min-w-0 flex-1 space-y-2">
+          <div className="min-w-0 flex-1 space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
               {report ? (
-                <Badge tone={STATUS_TONE[report.status] || "neutral"} dot>
-                  {RUN_STATUS_LABELS[report.status] || report.status}
-                </Badge>
+                isNoopReport ? (
+                  <Badge tone="neutral" dot>
+                    无需入库
+                  </Badge>
+                ) : (
+                  <Badge tone={STATUS_TONE[report.status] || "neutral"} dot>
+                    {RUN_STATUS_LABELS[report.status] || report.status}
+                  </Badge>
+                )
               ) : (
                 <Badge tone="neutral" dot>
                   暂无待审报告
@@ -264,20 +276,23 @@ export function ApprovalView({
                   {formatDateTime(report.approved_at || report.created)}
                 </span>
               )}
-              {report && (
-                <span className="rounded-full bg-[var(--dc-wash)] px-2 py-0.5 font-mono text-[11px] text-[var(--dc-muted)] tabular-nums">
-                  轨迹 #{report.start_seq + 1}–#{report.end_seq}
+              {report && coveredCount > 0 && (
+                <span
+                  title={`轨迹序列 #${report.start_seq + 1}–#${report.end_seq}`}
+                  className="rounded-full bg-[var(--dc-wash)] px-2.5 py-0.5 text-[11.5px] text-[var(--dc-muted)] tabular-nums"
+                >
+                  覆盖 {coveredCount} 条轨迹
                 </span>
               )}
               {report?.status === "approved" && items.length > 0 && (
-                <span className="rounded-full bg-[var(--dc-ok-wash)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--dc-ok)] tabular-nums">
+                <span className="rounded-full bg-[var(--dc-ok-wash)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--dc-ok)] tabular-nums">
                   已采纳 {acceptedCount} / 共 {items.length} 条
                 </span>
               )}
             </div>
 
             {report?.report_summary ? (
-              <p className="text-[13.5px] leading-relaxed text-[var(--dc-ink-secondary)]">
+              <p className="max-w-[74ch] text-[13.5px] leading-[1.7] text-[var(--dc-ink-secondary)]">
                 {report.report_summary}
               </p>
             ) : report?.status === "superseded" ? (
@@ -286,9 +301,33 @@ export function ApprovalView({
               </p>
             ) : !report ? (
               <p className="text-[13px] text-[var(--dc-muted)]">
-                暂无待审批变更。需要修改或整理已有文档时，可开启「临时授权整理」并让本机 Agent 处理。
+                暂无待审批变更。有新轨迹时点击右上角「立即分析」，或开启「临时授权整理」让本机 Agent 整理已有文档。
               </p>
             ) : null}
+
+            {/* 0 条新知识结论：直接收敛在一张卡片底部，不再拆成空虚线框 + 悬浮审批条 */}
+            {isNoopReport && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--dc-line-subtle)] pt-3 text-[12.5px] text-[var(--dc-muted)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--dc-ok)]" aria-hidden="true" />
+                  <span>
+                    {canSubmit
+                      ? "本次分析未发现需入库的仓库外知识，确认后将推进分析进度。"
+                      : "本次分析未发现需入库的仓库外知识，分析进度已自动更新。"}
+                  </span>
+                </span>
+                {canSubmit && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={submitting}
+                    onClick={() => void handleSubmitDecision()}
+                  >
+                    确认已读
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -319,6 +358,7 @@ export function ApprovalView({
               <div className="max-h-[220px] divide-y divide-[var(--dc-line-subtle)] overflow-y-auto rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface)]">
                 {historyRuns.map((run) => {
                   const isCurrent = report?.id === run.id;
+                  const isNoopHistory = run.status === "approved" && run.items === 0;
                   return (
                     <a
                       key={run.id}
@@ -330,15 +370,15 @@ export function ApprovalView({
                       }`}
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <Badge tone={STATUS_TONE[run.status] || "neutral"}>
-                          {RUN_STATUS_LABELS[run.status]}
+                        <Badge tone={isNoopHistory ? "neutral" : STATUS_TONE[run.status] || "neutral"}>
+                          {isNoopHistory ? "无需入库" : RUN_STATUS_LABELS[run.status]}
                         </Badge>
                         <span className="truncate font-medium">
                           {run.report_summary || "增量轨迹分析"}
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-3 font-mono text-[11.5px] text-[var(--dc-muted)] tabular-nums">
-                        <span>{run.items} 条建议</span>
+                        <span>{run.items > 0 ? `${run.items} 条建议` : "无变更"}</span>
                         <span>{formatDateTime(run.created)}</span>
                       </div>
                     </a>
@@ -543,16 +583,14 @@ export function ApprovalView({
                 );
               })}
             </div>
-          ) : report ? (
-            <div className="rounded-[13px] border border-dashed border-[var(--dc-line-strong)] bg-[var(--dc-surface-subtle)] px-6 py-12 text-center text-[13.5px] text-[var(--dc-muted)]">
-              {report.status === "ready"
-                ? "本次分析没有符合严格准入标准的新知识。"
-                : RUN_STATUS_LABELS[report.status]}
+          ) : report && !isNoopReport ? (
+            <div className="rounded-[13px] border border-dashed border-[var(--dc-line-strong)] bg-[var(--dc-surface-subtle)] px-6 py-10 text-center text-[13.5px] text-[var(--dc-muted)]">
+              {RUN_STATUS_LABELS[report.status] || report.status}
             </div>
           ) : null}
 
-          {/* 悬浮毛玻璃审批条 */}
-          {canSubmit && (
+          {/* 悬浮毛玻璃审批条（仅当存在待审变更条目时显示） */}
+          {canSubmit && items.length > 0 && (
             <div className="dc-dock-in sticky bottom-4 z-20 mx-auto mt-5 flex max-w-[780px] flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--dc-line-strong)]/80 bg-[var(--dc-surface)]/92 px-4 py-3 shadow-[0_14px_38px_-12px_rgba(15,23,42,0.22)] backdrop-blur-md">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span
@@ -560,35 +598,29 @@ export function ApprovalView({
                   aria-live="polite"
                   className="text-[13px] font-medium text-[var(--dc-ink-secondary)] tabular-nums"
                 >
-                  {items.length
-                    ? acceptedCount > 0
-                      ? `采纳 ${acceptedCount} 条 · 拒绝 ${rejectedCount} 条`
-                      : `未勾选采纳项（提交将拒绝全部 ${items.length} 条）`
-                    : "本次无新增知识，确认后推进游标"}
+                  {acceptedCount > 0
+                    ? `采纳 ${acceptedCount} 条 · 拒绝 ${rejectedCount} 条`
+                    : `未勾选采纳项（提交将拒绝全部 ${items.length} 条）`}
                 </span>
-                {items.length > 0 && (
-                  <>
-                    <span
-                      className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
-                        overCapacity
-                          ? "bg-[var(--dc-danger-wash)] font-semibold text-[var(--dc-danger)]"
-                          : "bg-[var(--dc-wash)] text-[var(--dc-muted)]"
-                      }`}
-                    >
-                      预计 {formatBytes(projectedBytes)} / {formatBytes(project.knowledge_limit)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={toggleAllChoices}
-                      className="rounded-[6px] px-2 py-0.5 text-[12px] font-medium text-[var(--dc-accent)] transition-colors hover:bg-[var(--dc-accent-wash)] cursor-pointer"
-                    >
-                      {acceptedCount === items.length ? "清空" : "全选"}
-                    </button>
-                  </>
-                )}
+                <span
+                  className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                    overCapacity
+                      ? "bg-[var(--dc-danger-wash)] font-semibold text-[var(--dc-danger)]"
+                      : "bg-[var(--dc-wash)] text-[var(--dc-muted)]"
+                  }`}
+                >
+                  预计 {formatBytes(projectedBytes)} / {formatBytes(project.knowledge_limit)}
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleAllChoices}
+                  className="rounded-[6px] px-2 py-0.5 text-[12px] font-medium text-[var(--dc-accent)] transition-colors hover:bg-[var(--dc-accent-wash)] cursor-pointer"
+                >
+                  {acceptedCount === items.length ? "清空" : "全选"}
+                </button>
               </div>
               <Button
-                variant={acceptedCount > 0 || items.length === 0 ? "primary" : "secondary"}
+                variant={acceptedCount > 0 ? "primary" : "secondary"}
                 loading={submitting}
                 disabled={overCapacity}
                 onClick={() => void handleSubmitDecision()}
