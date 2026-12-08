@@ -93,6 +93,45 @@ fn migrate_queue(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+fn read_setting(c: &Connection, key: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row("SELECT v FROM settings WHERE k=?1", [key], |r| r.get(0))
+        .optional()?)
+}
+fn validate_backend(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = Url::parse(trimmed)?;
+    if url.scheme() != "https"
+        && !(url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    {
+        return Err("use HTTPS for remote DevContext servers".into());
+    }
+    Ok(trimmed.to_owned())
+}
+fn resolve_backend(
+    c: &Connection,
+    env_api: Option<String>,
+    compiled_default: Option<&str>,
+) -> Result<(String, bool)> {
+    let saved = read_setting(c, "backend")?;
+    if let Some(raw) = env_api.filter(|v| !v.trim().is_empty()) {
+        let backend = validate_backend(&raw)?;
+        let switched = saved.as_deref() != Some(backend.as_str());
+        c.execute(
+            "INSERT OR REPLACE INTO settings(k,v) VALUES('backend',?1)",
+            [&backend],
+        )?;
+        return Ok((backend, switched));
+    }
+    if let Some(raw) = saved.filter(|v| !v.trim().is_empty()) {
+        return Ok((validate_backend(&raw)?, false));
+    }
+    if let Some(raw) = compiled_default.filter(|v| !v.trim().is_empty()) {
+        return Ok((validate_backend(raw)?, false));
+    }
+    Ok(("http://127.0.0.1:17865".into(), false))
+}
 fn app() -> Result<App> {
     let dir = env::var_os("DEVCONTEXT_GATEWAY_HOME")
         .map(PathBuf::from)
@@ -115,19 +154,34 @@ fn app() -> Result<App> {
         "INSERT OR IGNORE INTO settings VALUES('ipc',?1)",
         [Uuid::new_v4().to_string()],
     )?;
-    let backend = env::var("DEVCONTEXT_API").unwrap_or_else(|_| "http://127.0.0.1:17865".into());
-    let url = Url::parse(&backend)?;
-    if url.scheme() != "https"
-        && !(url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
-    {
-        return Err("use HTTPS for remote DevContext servers".into());
-    }
+    let (backend, switched) = resolve_backend(
+        &c,
+        env::var("DEVCONTEXT_API").ok(),
+        option_env!("DEVCONTEXT_DEFAULT_API"),
+    )?;
     let mut client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10));
-    if let Some(path) = env::var_os("DEVCONTEXT_CA_CERT") {
+    let env_ca = env::var_os("DEVCONTEXT_CA_CERT").filter(|v| !v.is_empty());
+    let ca_path: Option<PathBuf> = if let Some(path) = env_ca {
+        let p = PathBuf::from(path);
+        if let Some(s) = p.to_str() {
+            c.execute(
+                "INSERT OR REPLACE INTO settings(k,v) VALUES('ca_cert',?1)",
+                [s],
+            )?;
+        }
+        Some(p)
+    } else if switched {
+        c.execute("DELETE FROM settings WHERE k='ca_cert'", [])?;
+        None
+    } else {
+        read_setting(&c, "ca_cert")?
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    };
+    if let Some(path) = ca_path {
         let certificate = reqwest::Certificate::from_pem(&fs::read(path)?)?;
         client = client
             .tls_built_in_root_certs(false)
@@ -246,8 +300,11 @@ fn browser(app: &App, h: &HeaderMap) -> std::result::Result<(), (StatusCode, Str
     }
     Ok(())
 }
-async fn login(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn login(State(a): State<App>, h: HeaderMap, Json(mut body): Json<Value>) -> Response {
     browser(&a, &h)?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("client".into(), json!("device"));
+    }
     let r = a
         .client
         .post(format!("{}/api/login", a.backend))
@@ -263,6 +320,14 @@ async fn login(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> R
 }
 async fn logout(State(a): State<App>, h: HeaderMap) -> Response {
     browser(&a, &h)?;
+    if let Ok(Some((_, _, token))) = a.identity() {
+        let _ = a
+            .client
+            .post(format!("{}/api/logout", a.backend))
+            .bearer_auth(&token)
+            .send()
+            .await;
+    }
     a.db()
         .map_err(internal)?
         .execute("DELETE FROM identity WHERE backend=?1", [&a.backend])
@@ -273,18 +338,22 @@ fn store_identity(a: &App, data: &Value) -> Response {
     let org = data["org"]
         .as_str()
         .ok_or((StatusCode::FORBIDDEN, "需要客户账号".into()))?;
-    a.db()
-        .map_err(internal)?
-        .execute(
-            "INSERT OR REPLACE INTO identity VALUES(?1,?2,?3,?4)",
-            params![
-                a.backend,
-                data["email"].as_str(),
-                org,
-                data["token"].as_str()
-            ],
-        )
-        .map_err(internal)?;
+    let db = a.db().map_err(internal)?;
+    db.execute(
+        "INSERT OR REPLACE INTO settings(k,v) VALUES('backend',?1)",
+        [&a.backend],
+    )
+    .map_err(internal)?;
+    db.execute(
+        "INSERT OR REPLACE INTO identity VALUES(?1,?2,?3,?4)",
+        params![
+            a.backend,
+            data["email"].as_str(),
+            org,
+            data["token"].as_str()
+        ],
+    )
+    .map_err(internal)?;
     Ok(Json(json!({"email":data["email"]})))
 }
 async fn pair(State(a): State<App>, h: HeaderMap, Json(_): Json<Value>) -> Response {
@@ -867,5 +936,35 @@ mod tests {
         git(&path, &["remote", "remove", "origin"]).unwrap();
         assert!(remote(&path).is_none());
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn resolves_and_persists_backend_priority() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);")
+            .unwrap();
+        // Default localhost fallback
+        assert_eq!(
+            resolve_backend(&db, None, None).unwrap(),
+            ("http://127.0.0.1:17865".into(), false)
+        );
+        // Compiled default used when no env or saved setting
+        assert_eq!(
+            resolve_backend(&db, None, Some("https://dc.example.com/")).unwrap(),
+            ("https://dc.example.com".into(), false)
+        );
+        // Env overrides compiled default and persists to settings
+        assert_eq!(
+            resolve_backend(&db, Some("https://trial.example.com/".into()), Some("https://dc.example.com"))
+                .unwrap(),
+            ("https://trial.example.com".into(), true)
+        );
+        // Subsequent launch without env reads persisted backend
+        assert_eq!(
+            resolve_backend(&db, None, Some("https://dc.example.com")).unwrap(),
+            ("https://trial.example.com".into(), false)
+        );
+        // Remote HTTP is rejected
+        assert!(resolve_backend(&db, Some("http://trial.example.com".into()), None).is_err());
     }
 }

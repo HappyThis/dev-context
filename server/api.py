@@ -80,6 +80,9 @@ async def private_api_responses(request: Request, call_next):
 Console = Literal["admin", "customer"]
 LEGACY_SESSION_COOKIE = "dc_session"
 SESSION_COOKIES = {"admin": "dc_admin_session", "customer": "dc_customer_session"}
+WEB_SESSION_DAYS = 7
+DEVICE_SESSION_DAYS = 30
+DEVICE_RENEW_THRESHOLD_DAYS = 29
 
 
 def require_console(account, console: Console | None):
@@ -90,7 +93,13 @@ def require_console(account, console: Console | None):
     return account
 
 
-def user(request: Request, console: Console | None = None, *, allow_legacy_cookie=False):
+def user(
+    request: Request,
+    console: Console | None = None,
+    *,
+    allow_legacy_cookie=False,
+    renew_device=True,
+):
     cookie = SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE)
     token = request.headers.get("authorization", "").removeprefix(
         "Bearer "
@@ -99,15 +108,25 @@ def user(request: Request, console: Console | None = None, *, allow_legacy_cooki
         token = request.cookies.get(LEGACY_SESSION_COOKIE)
     if not token:
         raise HTTPException(401, "请登录")
+    hashed = token_hash(token)
     with connect() as c:
         row = c.execute(
-            """SELECT a.id,a.org,a.email FROM accounts a JOIN sessions s ON s.account=a.id
-                         WHERE s.token=%s AND s.expires>now() AND a.enabled""",
-            (token_hash(token),),
+            """SELECT a.id,a.org,a.email,s.kind,
+                      (s.expires < now() + make_interval(days => %s)) AS should_renew
+                 FROM accounts a JOIN sessions s ON s.account=a.id
+                WHERE s.token=%s AND s.expires>now() AND a.enabled""",
+            (DEVICE_RENEW_THRESHOLD_DAYS, hashed),
         ).fetchone()
+        if row and renew_device and row["kind"] == "device" and row["should_renew"]:
+            c.execute(
+                """UPDATE sessions
+                      SET expires = now() + make_interval(days => %s)
+                    WHERE token=%s AND kind='device'""",
+                (DEVICE_SESSION_DAYS, hashed),
+            )
     if not row:
         raise HTTPException(401, "请登录")
-    return require_console(row, console)
+    return require_console({"id": row["id"], "org": row["org"], "email": row["email"]}, console)
 
 
 def customer(request: Request):
@@ -121,6 +140,7 @@ def admin(request: Request):
 class Login(BaseModel):
     email: str
     password: str = Field(min_length=1, max_length=512)
+    client: Literal["web", "device"] = "web"
 
 
 @api.post("/api/login")
@@ -137,21 +157,24 @@ def login(body: Login, request: Request, response: Response, console: Console | 
         if not ok:
             raise HTTPException(401, "账号、密码或状态有误")
         require_console(u, console)
+        session_kind = "device" if (body.client == "device" and console is None) else "web"
+        ttl_days = DEVICE_SESSION_DAYS if session_kind == "device" else WEB_SESSION_DAYS
         token = secrets.token_urlsafe(32)
         c.execute(
-            "INSERT INTO sessions VALUES(%s,%s,now()+interval '7 days')",
-            (token_hash(token), u["id"]),
+            "INSERT INTO sessions(token,account,expires,kind) VALUES(%s,%s,now()+make_interval(days => %s),%s)",
+            (token_hash(token), u["id"], ttl_days, session_kind),
         )
-        response.set_cookie(
-            SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE),
-            token,
-            httponly=True,
-            samesite="strict",
-            secure=os.getenv("DEVCONTEXT_HTTPS") == "1",
-            max_age=604800,
-        )
-        if console is not None and LEGACY_SESSION_COOKIE in request.cookies:
-            response.delete_cookie(LEGACY_SESSION_COOKIE)
+        if session_kind == "web":
+            response.set_cookie(
+                SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE),
+                token,
+                httponly=True,
+                samesite="strict",
+                secure=os.getenv("DEVCONTEXT_HTTPS") == "1",
+                max_age=WEB_SESSION_DAYS * 86400,
+            )
+            if console is not None and LEGACY_SESSION_COOKIE in request.cookies:
+                response.delete_cookie(LEGACY_SESSION_COOKIE)
         return {"token": token, "email": u["email"], "org": u["org"]}
 
 
@@ -206,8 +229,8 @@ def poll_device(body: DevicePoll):
             raise HTTPException(403, "账号已停用")
         token = secrets.token_urlsafe(32)
         c.execute(
-            "INSERT INTO sessions VALUES(%s,%s,now()+interval '7 days')",
-            (token_hash(token), account["id"]),
+            "INSERT INTO sessions(token,account,expires,kind) VALUES(%s,%s,now()+make_interval(days => %s),'device')",
+            (token_hash(token), account["id"], DEVICE_SESSION_DAYS),
         )
         c.execute(
             "DELETE FROM device_codes WHERE device_hash=%s", (row["device_hash"],)
@@ -217,7 +240,7 @@ def poll_device(body: DevicePoll):
 
 @api.get("/api/me")
 def me(request: Request, console: Console | None = None):
-    return user(request, console)
+    return user(request, console, renew_device=False)
 
 
 @api.get("/api/orgs")
@@ -1035,6 +1058,9 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
 def logout(request: Request, response: Response, console: Console | None = None):
     cookie = SESSION_COOKIES.get(console, LEGACY_SESSION_COOKIE)
     tokens = {request.cookies.get(cookie, "")}
+    auth = request.headers.get("authorization", "")
+    if auth.startswith("Bearer "):
+        tokens.add(auth.removeprefix("Bearer ").strip())
     if console is None:
         tokens.update(request.cookies.get(name, "") for name in SESSION_COOKIES.values())
     with connect() as c:

@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS orgs(id uuid PRIMARY KEY, name text UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts(id uuid PRIMARY KEY, org uuid REFERENCES orgs, email text UNIQUE NOT NULL, password text NOT NULL, enabled boolean DEFAULT true NOT NULL);
-CREATE TABLE IF NOT EXISTS sessions(token text PRIMARY KEY, account uuid NOT NULL REFERENCES accounts, expires timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(token text PRIMARY KEY, account uuid NOT NULL REFERENCES accounts, expires timestamptz NOT NULL, kind text NOT NULL DEFAULT 'web' CHECK (kind IN ('web','device')));
 CREATE TABLE IF NOT EXISTS projects(id uuid PRIMARY KEY, org uuid NOT NULL REFERENCES orgs, remote text NOT NULL, head text NOT NULL DEFAULT '', cursor bigint NOT NULL DEFAULT 0, generation integer NOT NULL DEFAULT 0, current_run uuid, UNIQUE(org,remote));
 CREATE TABLE IF NOT EXISTS events(seq bigserial PRIMARY KEY, org uuid NOT NULL REFERENCES orgs, session_id text NOT NULL, event_id text NOT NULL, kind text NOT NULL, body jsonb NOT NULL, roots jsonb NOT NULL, occurred_at timestamptz, received timestamptz DEFAULT now() NOT NULL, UNIQUE(org,session_id,event_id));
 CREATE TABLE IF NOT EXISTS event_projects(seq bigint REFERENCES events, project uuid REFERENCES projects, PRIMARY KEY(seq,project));

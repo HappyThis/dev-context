@@ -542,3 +542,102 @@ def test_zero_suggestion_run_auto_advances_cursor_and_ready_watermark(client):
     assert proj_after["pending_events"] == 1
     assert proj_after["pending_sessions"] == 1
 
+
+def test_device_session_sliding_renewal_and_bearer_logout(client):
+    cl = client
+    admin = auth(cl, "admin@localhost", "integration-password")
+    org = cl.post("/api/orgs", json={"name": "sliding"}, headers=admin).json()["id"]
+    email = "sliding@example.test"
+    acc = cl.post(f"/api/orgs/{org}/accounts", json={"email": email}, headers=admin)
+    assert acc.status_code == 201, acc.text
+    pwd = acc.json()["initial_password"]
+    u = auth(cl, email, pwd)
+
+    # 1. Web login -> kind='web', ~7-day expiry
+    web_tok = cl.post("/api/login", json={"email": email, "password": pwd}).json()["token"]
+    cl.cookies.clear()
+    # 2. Gateway password login -> kind='device', ~30-day expiry
+    pwd_dev_tok = cl.post(
+        "/api/login",
+        json={"email": email, "password": pwd, "client": "device"},
+    ).json()["token"]
+    # 3. Device pairing -> kind='device', ~30-day expiry
+    started = cl.post("/api/devices/start").json()
+    cl.post("/api/devices/authorize", headers=u, json={"user_code": started["user_code"]}).raise_for_status()
+    pair_dev_tok = cl.post("/api/devices/poll", json={"device_code": started["device_code"]}).json()["token"]
+
+    with core.connect() as c:
+        w = c.execute(
+            "SELECT kind, EXTRACT(EPOCH FROM (expires - now())) AS rem FROM sessions WHERE token=%s",
+            (core.token_hash(web_tok),),
+        ).fetchone()
+        p = c.execute(
+            "SELECT kind, EXTRACT(EPOCH FROM (expires - now())) AS rem FROM sessions WHERE token=%s",
+            (core.token_hash(pwd_dev_tok),),
+        ).fetchone()
+        d = c.execute(
+            "SELECT kind, EXTRACT(EPOCH FROM (expires - now())) AS rem FROM sessions WHERE token=%s",
+            (core.token_hash(pair_dev_tok),),
+        ).fetchone()
+    assert w["kind"] == "web" and 6 * 86400 < w["rem"] <= 7 * 86400 + 60
+    assert p["kind"] == "device" and 29 * 86400 < p["rem"] <= 30 * 86400 + 60
+    assert d["kind"] == "device" and 29 * 86400 < d["rem"] <= 30 * 86400 + 60
+
+    # 4. Write throttle: fresh device session (>= 29 days left) should NOT rewrite expires
+    with core.connect() as c:
+        before_fresh = c.execute(
+            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
+        ).fetchone()["expires"]
+    cl.get("/api/projects", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
+    with core.connect() as c:
+        after_fresh = c.execute(
+            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
+        ).fetchone()["expires"]
+    assert after_fresh == before_fresh
+
+    # 5. Age both device and web sessions below renewal threshold (e.g. 10 days left for device, 3 days for web)
+    with core.connect() as c:
+        c.execute(
+            "UPDATE sessions SET expires = now() + interval '10 days' WHERE token=%s",
+            (core.token_hash(pair_dev_tok),),
+        )
+        c.execute(
+            "UPDATE sessions SET expires = now() + interval '3 days' WHERE token=%s",
+            (core.token_hash(web_tok),),
+        )
+        aged_dev = c.execute(
+            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
+        ).fetchone()["expires"]
+        aged_web = c.execute(
+            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(web_tok),)
+        ).fetchone()["expires"]
+
+    # /api/me heartbeat must NOT renew device session
+    cl.get("/api/me", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
+    with core.connect() as c:
+        after_me = c.execute(
+            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
+        ).fetchone()["expires"]
+    assert after_me == aged_dev
+
+    # Real business endpoint DOES renew aged device session back to ~30 days, but NOT web session
+    cl.get("/api/projects", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
+    cl.get("/api/projects", headers={"Authorization": f"Bearer {web_tok}"}).raise_for_status()
+    with core.connect() as c:
+        renewed_dev = c.execute(
+            "SELECT EXTRACT(EPOCH FROM (expires - now())) AS rem FROM sessions WHERE token=%s",
+            (core.token_hash(pair_dev_tok),),
+        ).fetchone()["rem"]
+        unchanged_web = c.execute(
+            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(web_tok),)
+        ).fetchone()["expires"]
+    assert renewed_dev > 29.5 * 86400
+    assert unchanged_web == aged_web
+
+    # 6. Bearer logout revokes device token immediately
+    cl.post("/api/logout", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
+    assert cl.get("/api/me", headers={"Authorization": f"Bearer {pair_dev_tok}"}).status_code == 401
+    # Other device token remains valid
+    assert cl.get("/api/me", headers={"Authorization": f"Bearer {pwd_dev_tok}"}).status_code == 200
+
+

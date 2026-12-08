@@ -5,10 +5,11 @@ use std::{
     sync::Mutex,
 };
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, State, Theme,
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_updater::UpdaterExt;
 
 #[cfg(windows)]
@@ -322,8 +323,29 @@ async fn install_update(
     app.restart()
 }
 
+fn init_autostart(app: &tauri::App) -> bool {
+    let manager = app.autolaunch();
+    if std::env::var_os("DEVCONTEXT_NO_AUTOSTART").is_none() {
+        if let Ok(dir) = app.path().app_config_dir() {
+            let marker = dir.join("autostart_initialized");
+            if !marker.exists() {
+                let _ = manager.enable();
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let _ = std::fs::write(&marker, b"1");
+                }
+            }
+        }
+    }
+    manager.is_enabled().unwrap_or(false)
+}
+
 fn main() {
+    let silent = std::env::args().any(|arg| arg == "--autostart");
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
@@ -332,16 +354,31 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
+        .setup(move |app| {
             app.manage(AuthorizationPage::default());
             app.manage(Service(Mutex::new(Some(spawn_gateway()?))));
-            #[cfg(windows)]
+            let autostart_enabled = init_autostart(app);
             if let Some(w) = app.get_webview_window("main") {
+                #[cfg(windows)]
                 apply_windows_mica(&w, false);
+                if !silent {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
             }
             let show = MenuItem::with_id(app, "show", "打开 DevContext", true, None::<&str>)?;
+            let autostart_item = CheckMenuItem::with_id(
+                app,
+                "autostart",
+                "开机自动启动",
+                true,
+                autostart_enabled,
+                None::<&str>,
+            )?;
+            let sep = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "退出 DevContext", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &autostart_item, &sep, &quit])?;
+            let autostart_menu = autostart_item.clone();
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("DevContext")
@@ -365,13 +402,23 @@ fn main() {
                         }
                     }
                 })
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.unminimize();
                             let _ = w.show();
                             let _ = w.set_focus();
                         }
+                    }
+                    "autostart" => {
+                        let manager = app.autolaunch();
+                        let currently = manager.is_enabled().unwrap_or(false);
+                        let next = if currently {
+                            manager.disable().is_err()
+                        } else {
+                            manager.enable().is_ok()
+                        };
+                        let _ = autostart_menu.set_checked(next);
                     }
                     "quit" => app.exit(0),
                     _ => {}
