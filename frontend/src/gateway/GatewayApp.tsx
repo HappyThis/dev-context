@@ -223,6 +223,7 @@ function GatewayInner() {
 
   const [theme, setTheme] = useState<"light" | "dark">(readInitialTheme);
   const [status, setStatus] = useState<GatewayStatus | null>(null);
+  const lastStatusKeyRef = useRef<string>("");
   const [offlineError, setOfflineError] = useState(false);
 
   const [passwordMode, setPasswordMode] = useState(false);
@@ -302,7 +303,11 @@ function GatewayInner() {
       const next: GatewayStatus = native
         ? await native.invoke<GatewayStatus>("status")
         : await (await fetch("/status", { cache: "no-store" })).json();
-      setStatus(next);
+      const serialized = JSON.stringify(next);
+      if (serialized !== lastStatusKeyRef.current) {
+        lastStatusKeyRef.current = serialized;
+        setStatus(next);
+      }
       setOfflineError(false);
       if (next.email) {
         setPairing(null);
@@ -800,7 +805,7 @@ function GatewayInner() {
             <button
               type="button"
               onClick={() => setView("repos")}
-              className={`flex h-[34px] w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-all cursor-pointer ${
+              className={`flex h-[34px] w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-colors cursor-pointer ${
                 view === "repos"
                   ? "bg-[var(--dc-surface)] font-medium text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.06),inset_0_1px_0_var(--dc-specular)]"
                   : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)]"
@@ -820,7 +825,7 @@ function GatewayInner() {
             <button
               type="button"
               onClick={() => setView("activity")}
-              className={`flex h-[34px] w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-all cursor-pointer ${
+              className={`flex h-[34px] w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-colors cursor-pointer ${
                 view === "activity"
                   ? "bg-[var(--dc-surface)] font-medium text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.06),inset_0_1px_0_var(--dc-specular)]"
                   : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)]"
@@ -999,8 +1004,11 @@ function GatewayInner() {
               </div>
             )}
 
-            {view === "repos" ? (
-              <section aria-label="同步项目" className="flex min-h-0 flex-1 flex-col">
+            <section
+              aria-label="同步项目"
+              aria-hidden={view !== "repos"}
+              className={view === "repos" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+            >
                 {status.repositories.length > 0 ? (
                   <div className="min-h-0 flex-1 overflow-y-auto rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/55 divide-y divide-[var(--dc-line-subtle)]">
                     {status.repositories.map((repo) => {
@@ -1047,8 +1055,11 @@ function GatewayInner() {
                   </div>
                 )}
               </section>
-            ) : (
-              <div className="flex min-h-0 flex-1 flex-col gap-3.5">
+
+            <div
+              aria-hidden={view !== "activity"}
+              className={view === "activity" ? "flex min-h-0 flex-1 flex-col gap-3.5" : "hidden"}
+            >
                 <div className="shrink-0 divide-y divide-[var(--dc-line-subtle)] overflow-hidden rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)]/55 text-[12.5px]">
                   <div className="flex items-center justify-between gap-3 px-4 py-2.5">
                     <span className="text-[var(--dc-muted)]">服务端地址</span>
@@ -1126,7 +1137,6 @@ function GatewayInner() {
                   )}
                 </div>
               </div>
-            )}
           </main>
         </div>
       </div>

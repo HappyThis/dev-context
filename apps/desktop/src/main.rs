@@ -113,6 +113,15 @@ fn apply_windows_mica(window: &tauri::WebviewWindow, dark: bool) {
 struct Service(Mutex<Option<Child>>);
 #[derive(Default)]
 struct AuthorizationPage(Mutex<Option<reqwest::Url>>);
+struct LocalHttp(reqwest::Client);
+
+fn build_local_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("local http client")
+}
 
 fn gateway_command() -> std::io::Result<Command> {
     let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) {
@@ -143,8 +152,10 @@ fn endpoint(path: &str) -> String {
 }
 
 #[tauri::command]
-async fn status() -> Result<Value, String> {
-    reqwest::get(endpoint("status"))
+async fn status(http: State<'_, LocalHttp>) -> Result<Value, String> {
+    http.0
+        .get(endpoint("status"))
+        .send()
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -155,8 +166,12 @@ async fn status() -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn pair_device(page: State<'_, AuthorizationPage>) -> Result<Value, String> {
-    let mut device: Value = reqwest::Client::new()
+async fn pair_device(
+    http: State<'_, LocalHttp>,
+    page: State<'_, AuthorizationPage>,
+) -> Result<Value, String> {
+    let mut device: Value = http
+        .0
         .post(endpoint("pair"))
         .json(&serde_json::json!({}))
         .send()
@@ -192,8 +207,12 @@ fn reopen_authorization(page: State<'_, AuthorizationPage>) -> Result<(), String
 }
 
 #[tauri::command]
-async fn login(email: String, password: String) -> Result<(), String> {
-    reqwest::Client::new()
+async fn login(
+    http: State<'_, LocalHttp>,
+    email: String,
+    password: String,
+) -> Result<(), String> {
+    http.0
         .post(endpoint("login"))
         .json(&serde_json::json!({ "email": email, "password": password }))
         .send()
@@ -205,8 +224,8 @@ async fn login(email: String, password: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn logout() -> Result<(), String> {
-    reqwest::Client::new()
+async fn logout(http: State<'_, LocalHttp>) -> Result<(), String> {
+    http.0
         .post(endpoint("logout"))
         .send()
         .await
@@ -356,6 +375,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             app.manage(AuthorizationPage::default());
+            app.manage(LocalHttp(build_local_http()));
             app.manage(Service(Mutex::new(Some(spawn_gateway()?))));
             let autostart_enabled = init_autostart(app);
             if let Some(w) = app.get_webview_window("main") {

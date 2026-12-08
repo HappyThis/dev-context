@@ -148,6 +148,7 @@ fn app() -> Result<App> {
       CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identity(backend TEXT PRIMARY KEY,email TEXT NOT NULL,org TEXT NOT NULL,token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS activity(backend TEXT NOT NULL,org TEXT NOT NULL,event_key TEXT NOT NULL,session TEXT NOT NULL,kind TEXT NOT NULL,roots TEXT NOT NULL,bytes INTEGER NOT NULL,captured INTEGER NOT NULL DEFAULT(unixepoch()),delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(backend,org,event_key));
+      CREATE INDEX IF NOT EXISTS activity_recent ON activity(backend,org,captured DESC);
       CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY,backend TEXT NOT NULL,org TEXT NOT NULL,event_key TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(backend,org,event_key));")?;
     migrate_queue(&mut c)?;
     c.execute(
@@ -431,25 +432,69 @@ async fn pair(State(a): State<App>, h: HeaderMap, Json(_): Json<Value>) -> Respo
 }
 async fn status(State(a): State<App>, h: HeaderMap) -> Response {
     browser(&a, &h)?;
-    let identity = a.identity().map_err(internal)?;
-    let count: i64 = a
-        .db()
-        .map_err(internal)?
-        .query_row(
+    let app = a.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value> {
+        use rusqlite::OptionalExtension;
+        let db = app.db()?;
+        let identity: Option<(String, String, String)> = db
+            .query_row(
+                "SELECT email,org,token FROM identity WHERE backend=?1",
+                [&app.backend],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let org = identity.as_ref().map(|v| &v.1);
+        let count: i64 = db.query_row(
             "SELECT count(*) FROM queue WHERE backend=?1 AND org=?2",
-            params![a.backend, identity.as_ref().map(|v| &v.1)],
+            params![app.backend, org],
             |r| r.get(0),
-        )
-        .map_err(internal)?;
-    let db = a.db().map_err(internal)?;
-    let org = identity.as_ref().map(|v| &v.1);
-    let mut stats=db.prepare("SELECT j.value, COUNT(DISTINCT a.session), SUM(a.bytes),MAX(a.captured) FROM activity a,json_each(a.roots) j WHERE a.backend=?1 AND a.org=?2 GROUP BY j.value ORDER BY MAX(a.captured) DESC").map_err(internal)?;
-    let repositories=stats.query_map(params![a.backend,org],|r|Ok(json!({"remote":r.get::<_,String>(0)?,"sessions":r.get::<_,i64>(1)?,"bytes":r.get::<_,i64>(2)?,"time":r.get::<_,i64>(3)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
-    let mut recent=db.prepare("SELECT kind,captured,delivered FROM activity WHERE backend=?1 AND org=?2 ORDER BY captured DESC,rowid DESC LIMIT 20").map_err(internal)?;
-    let activity=recent.query_map(params![a.backend,org],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"time":r.get::<_,i64>(1)?,"delivered":r.get::<_,bool>(2)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
-    Ok(Json(
-        json!({"email":identity.map(|v|v.0),"backend":a.backend,"backend_unavailable":a.backend_unavailable.load(std::sync::atomic::Ordering::Relaxed),"queued":count,"repositories":repositories,"activity":activity}),
-    ))
+        )?;
+        let mut stats = db.prepare(
+            "SELECT j.value, COUNT(DISTINCT a.session), SUM(a.bytes), MAX(a.captured)
+             FROM activity a, json_each(a.roots) j
+             WHERE a.backend=?1 AND a.org=?2
+             GROUP BY j.value
+             ORDER BY MAX(a.captured) DESC",
+        )?;
+        let repositories = stats
+            .query_map(params![app.backend, org], |r| {
+                Ok(json!({
+                    "remote": r.get::<_, String>(0)?,
+                    "sessions": r.get::<_, i64>(1)?,
+                    "bytes": r.get::<_, i64>(2)?,
+                    "time": r.get::<_, i64>(3)?
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut recent = db.prepare(
+            "SELECT kind, captured, delivered
+             FROM activity
+             WHERE backend=?1 AND org=?2
+             ORDER BY captured DESC, rowid DESC
+             LIMIT 20",
+        )?;
+        let activity = recent
+            .query_map(params![app.backend, org], |r| {
+                Ok(json!({
+                    "kind": r.get::<_, String>(0)?,
+                    "time": r.get::<_, i64>(1)?,
+                    "delivered": r.get::<_, bool>(2)?
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({
+            "email": identity.map(|v| v.0),
+            "backend": app.backend,
+            "backend_unavailable": app.backend_unavailable.load(std::sync::atomic::Ordering::Relaxed),
+            "queued": count,
+            "repositories": repositories,
+            "activity": activity
+        }))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(Json(payload))
 }
 const MAX_STRING_BYTES: usize = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -575,9 +620,9 @@ async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) ->
     tx.commit().map_err(internal)?;
     Ok(Json(json!({"collected":true})))
 }
-async fn flush(a: &App) -> Result<()> {
+async fn flush(a: &App) -> Result<bool> {
     let Some((_, org, token)) = a.identity()? else {
-        return Ok(());
+        return Ok(false);
     };
     let row: Option<(i64, String)> = {
         use rusqlite::OptionalExtension;
@@ -611,6 +656,7 @@ async fn flush(a: &App) -> Result<()> {
             tx.execute("UPDATE activity SET delivered=1 WHERE backend=?1 AND org=?2 AND event_key=(SELECT event_key FROM queue WHERE id=?3)",params![a.backend,org,id])?;
             tx.execute("DELETE FROM queue WHERE id=?1", [id])?;
             tx.commit()?;
+            return Ok(true);
         } else if matches!(
             r.status(),
             StatusCode::BAD_REQUEST
@@ -620,11 +666,12 @@ async fn flush(a: &App) -> Result<()> {
             // 不可恢复的客户端错误直接丢弃队头坏包，避免永久阻塞后续正常轨迹
             eprintln!("DevContext flush: dropping unrecoverable event id={id} HTTP {}", r.status());
             a.db()?.execute("DELETE FROM queue WHERE id=?1", [id])?;
+            return Ok(true);
         } else {
             return Err(format!("upload HTTP {}", r.status()).into());
         }
     }
-    Ok(())
+    Ok(false)
 }
 async fn search(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
     ipc(&a, &h)?;
@@ -759,12 +806,12 @@ async fn serve(a: App) -> Result<()> {
     let background = a.clone();
     tokio::spawn(async move {
         loop {
-            let wait = if flush(&background).await.is_ok() {
-                1
-            } else {
-                8
+            let wait = match flush(&background).await {
+                Ok(true) => Duration::from_millis(50),
+                Ok(false) => Duration::from_secs(1),
+                Err(_) => Duration::from_secs(8),
             };
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            tokio::time::sleep(wait).await;
         }
     });
     let session = a.clone();

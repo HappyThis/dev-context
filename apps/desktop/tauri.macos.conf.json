@@ -8,6 +8,7 @@
       "minHeight": 420,
       "resizable": true,
       "maximizable": true,
+      "visible": false,
       "decorations": true,
       "shadow": true,
       "transparent": false,
