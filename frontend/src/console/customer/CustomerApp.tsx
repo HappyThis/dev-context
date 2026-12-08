@@ -118,7 +118,10 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
     () => projects.find((item) => item.id === projectId) ?? null,
     [projects, projectId],
   );
+  const isEnvProject = activeProject?.remote === "@environment";
   const canApprove = Boolean(activeProject?.can_approve);
+  const canAnalyzeProject = canApprove && !isEnvProject;
+  const showReportTab = isReportTab && !isEnvProject;
   const activeGrant: WriteGrant | null = knowledge.active_grant ?? activeProject?.active_grant ?? null;
 
   // Live countdown ticker whenever a temporary write grant is active.
@@ -367,7 +370,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
     () => [...new Set(["index.md", ...Object.keys(knowledge.files)])].sort(),
     [knowledge.files],
   );
-  const activeDocPath = !isReportTab && parts[3] ? decodeURIComponent(parts[3]) : "index.md";
+  const activeDocPath = !showReportTab && parts[3] ? decodeURIComponent(parts[3]) : "index.md";
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
@@ -612,7 +615,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                 return (
                   <a
                     key={item.id}
-                    href={`#project/${item.id}/${item.pending ? "report" : "knowledge"}`}
+                    href={`#project/${item.id}/${!isEnv && item.pending ? "report" : "knowledge"}`}
                     aria-label={`${projectName(item.remote)}${item.pending ? `，${item.pending} 条待审批` : ""}`}
                     className="group flex flex-col justify-between gap-3 rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-4 no-underline transition-all hover:border-[var(--dc-accent-line)] hover:shadow-[0_4px_16px_-8px_rgba(79,70,229,0.2)]"
                   >
@@ -641,8 +644,9 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--dc-line-subtle)] pt-3">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {item.pending > 0 && <Badge tone="accent" dot>{item.pending} 条待审批</Badge>}
-                        {item.can_approve && item.pending_events > 0 && (
+                        {isEnv && <Badge tone="neutral">全组织共享</Badge>}
+                        {!isEnv && item.pending > 0 && <Badge tone="accent" dot>{item.pending} 条待审批</Badge>}
+                        {!isEnv && item.can_approve && item.pending_events > 0 && (
                           <Badge tone="neutral">
                             {item.pending_sessions} 场会话 · {item.pending_events} 条待分析
                           </Badge>
@@ -705,21 +709,21 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                 <nav aria-label="项目视图" className="-mb-px flex items-center gap-6">
                   <a
                     href={`#project/${activeProject.id}/knowledge`}
-                    aria-current={!isReportTab ? "page" : undefined}
+                    aria-current={!showReportTab ? "page" : undefined}
                     className={`relative pb-2.5 text-[13.5px] no-underline transition-colors ${
-                      !isReportTab
+                      !showReportTab
                         ? "font-semibold text-[var(--dc-ink)] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:rounded-full after:bg-[var(--dc-ink)]"
                         : "font-medium text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
                     }`}
                   >
                     项目知识
                   </a>
-                  {canApprove && (
+                  {canAnalyzeProject && (
                     <a
                       href={`#project/${activeProject.id}/report`}
-                      aria-current={isReportTab ? "page" : undefined}
+                      aria-current={showReportTab ? "page" : undefined}
                       className={`relative inline-flex items-center gap-1.5 pb-2.5 text-[13.5px] no-underline transition-colors ${
-                        isReportTab
+                        showReportTab
                           ? "font-semibold text-[var(--dc-ink)] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:rounded-full after:bg-[var(--dc-ink)]"
                           : "font-medium text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
                       }`}
@@ -729,7 +733,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                         <span className="rounded-full bg-[var(--dc-accent)] px-1.5 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-white">
                           {activeProject.pending}
                         </span>
-                      ) : !isReportTab && pendingEvents > 0 ? (
+                      ) : !showReportTab && pendingEvents > 0 ? (
                         <span
                           title={`${pendingEvents} 条新轨迹待分析`}
                           className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--dc-accent)]"
@@ -739,7 +743,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                   )}
                 </nav>
 
-                {isReportTab && canApprove && (
+                {showReportTab && canAnalyzeProject && (
                   <div className="flex items-center gap-2.5 pb-2">
                     <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--dc-muted)] tabular-nums">
                       <Activity
@@ -778,7 +782,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
               {analysisProgress && <AnalysisProgressBar state={analysisProgress} />}
 
               {/* 主内容区 */}
-              {isReportTab ? (
+              {showReportTab ? (
                 canApprove ? (
                   <ApprovalView
                     project={activeProject}

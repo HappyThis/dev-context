@@ -325,10 +325,7 @@ def token_hash(token):
 
 def coverage(c, project):
     if project["remote"] == "@environment":
-        return c.execute(
-            "SELECT coalesce(max(seq),0) AS n FROM events WHERE org=%s",
-            (project["org"],),
-        ).fetchone()["n"]
+        return 0
     return c.execute(
         "SELECT coalesce(max(seq),0) AS n FROM event_projects WHERE project=%s",
         (project["id"],),
@@ -336,6 +333,8 @@ def coverage(c, project):
 
 
 def pending_trace_stats(c, project):
+    if project["remote"] == "@environment":
+        return {"events": 0, "sessions": 0}
     watermark = int(project["cursor"] or 0)
     current_run = project.get("current_run")
     if current_run:
@@ -345,17 +344,10 @@ def pending_trace_stats(c, project):
         ).fetchone()
         if ready and ready["end_seq"] is not None:
             watermark = max(watermark, int(ready["end_seq"]))
-    if project["remote"] == "@environment":
-        row = c.execute(
-            """SELECT count(*) AS events, count(DISTINCT session_id) AS sessions
-               FROM events WHERE org=%s AND seq>%s""",
-            (project["org"], watermark),
-        ).fetchone()
-    else:
-        row = c.execute(
-            """SELECT count(*) AS events, count(DISTINCT e.session_id) AS sessions
-               FROM events e JOIN event_projects ep ON ep.seq=e.seq
-               WHERE ep.project=%s AND e.seq>%s""",
-            (project["id"], watermark),
-        ).fetchone()
+    row = c.execute(
+        """SELECT count(*) AS events, count(DISTINCT e.session_id) AS sessions
+           FROM events e JOIN event_projects ep ON ep.seq=e.seq
+           WHERE ep.project=%s AND e.seq>%s""",
+        (project["id"], watermark),
+    ).fetchone()
     return {"events": int(row["events"]), "sessions": int(row["sessions"])}

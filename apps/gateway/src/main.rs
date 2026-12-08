@@ -451,6 +451,67 @@ async fn status(State(a): State<App>, h: HeaderMap) -> Response {
         json!({"email":identity.map(|v|v.0),"backend":a.backend,"backend_unavailable":a.backend_unavailable.load(std::sync::atomic::Ordering::Relaxed),"queued":count,"repositories":repositories,"activity":activity}),
     ))
 }
+const MAX_STRING_BYTES: usize = 64 * 1024;
+const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let head_target = (max_bytes * 3) / 4;
+    let tail_target = max_bytes.saturating_sub(head_target).saturating_sub(64);
+    let mut head_end = head_target.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_target);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return s[..head_end].to_owned();
+    }
+    let dropped = tail_start - head_end;
+    format!(
+        "{}\n...[truncated {} bytes]...\n{}",
+        &s[..head_end],
+        dropped,
+        &s[tail_start..]
+    )
+}
+
+fn truncate_json(value: &mut Value, max_str_bytes: usize) {
+    match value {
+        Value::String(s) => {
+            if s.len() > max_str_bytes {
+                *s = truncate_str(s, max_str_bytes);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                truncate_json(item, max_str_bytes);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                truncate_json(val, max_str_bytes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn shrink_payload_body(payload: &mut Value) {
+    for limit in [MAX_STRING_BYTES, 8 * 1024, 1024] {
+        if let Some(body) = payload.get_mut("body") {
+            truncate_json(body, limit);
+        }
+        if payload.to_string().len() <= MAX_PAYLOAD_BYTES {
+            return;
+        }
+    }
+}
+
 async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
     ipc(&a, &h)?;
     let occurred_at = SystemTime::now()
@@ -486,15 +547,20 @@ async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) ->
         "last_assistant_message",
     ] {
         if let Some(val) = body.get(key) {
-            facts.insert(key.to_owned(), val.clone());
+            let mut clipped = val.clone();
+            truncate_json(&mut clipped, MAX_STRING_BYTES);
+            facts.insert(key.to_owned(), clipped);
         }
     }
     let key = format!(
         "{:x}",
         Sha256::digest(json!([session, kind, facts]).to_string().as_bytes())
     );
-    let payload =
+    let mut payload =
         json!({"session_id":session,"event_id":key,"kind":kind,"remotes":remotes,"body":facts,"occurred_at":occurred_at});
+    if payload.to_string().len() > MAX_PAYLOAD_BYTES {
+        shrink_payload_body(&mut payload);
+    }
     let mut db = a.db().map_err(internal)?;
     let tx = db.transaction().map_err(internal)?;
     let serialized = payload.to_string();
@@ -523,7 +589,13 @@ async fn flush(a: &App) -> Result<()> {
             )
             .optional()?
     };
-    if let Some((id, body)) = row {
+    if let Some((id, mut body)) = row {
+        if body.len() > MAX_PAYLOAD_BYTES {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&body) {
+                shrink_payload_body(&mut parsed);
+                body = parsed.to_string();
+            }
+        }
         let r = a
             .client
             .post(format!("{}/api/traces", a.backend))
@@ -539,6 +611,15 @@ async fn flush(a: &App) -> Result<()> {
             tx.execute("UPDATE activity SET delivered=1 WHERE backend=?1 AND org=?2 AND event_key=(SELECT event_key FROM queue WHERE id=?3)",params![a.backend,org,id])?;
             tx.execute("DELETE FROM queue WHERE id=?1", [id])?;
             tx.commit()?;
+        } else if matches!(
+            r.status(),
+            StatusCode::BAD_REQUEST
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            // 不可恢复的客户端错误直接丢弃队头坏包，避免永久阻塞后续正常轨迹
+            eprintln!("DevContext flush: dropping unrecoverable event id={id} HTTP {}", r.status());
+            a.db()?.execute("DELETE FROM queue WHERE id=?1", [id])?;
         } else {
             return Err(format!("upload HTTP {}", r.status()).into());
         }
@@ -966,5 +1047,25 @@ mod tests {
         );
         // Remote HTTP is rejected
         assert!(resolve_backend(&db, Some("http://trial.example.com".into()), None).is_err());
+    }
+
+    #[test]
+    fn truncates_oversized_utf8_payload_safely() {
+        let big = "中文测试内容".repeat(40_000); // > 700KB UTF-8
+        let mut payload = json!({
+            "session_id": "s1",
+            "event_id": "e1",
+            "kind": "PostToolUse",
+            "remotes": ["https://example.com/a/b.git"],
+            "body": {"tool_response": big},
+            "occurred_at": 1700000000
+        });
+        shrink_payload_body(&mut payload);
+        let serialized = payload.to_string();
+        assert!(serialized.len() <= MAX_PAYLOAD_BYTES);
+        assert!(payload["body"]["tool_response"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated "));
     }
 }

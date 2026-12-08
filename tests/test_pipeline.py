@@ -189,9 +189,25 @@ def test_trace_review_publish_and_isolation(client):
     assert "external/index.md" not in cl.get(endpoint + "/knowledge", headers=user).json()["files"]
     assert core.file_at(project, mod_res.json()["head"], "external/compat.md") == modified["markdown"]
 
-    env = next(p["id"] for p in projects if p["remote"] == "@environment")
+    env_project = next(p for p in cl.get("/api/projects", headers=user).json() if p["remote"] == "@environment")
+    env = env_project["id"]
     assign_reviewer(cl, admin, org, env, user)
-    assert cl.post(f"/api/projects/{env}/analyze", headers=user).status_code == 202
+    env_after = next(p for p in cl.get("/api/projects", headers=user).json() if p["id"] == env)
+    assert env_after["pending_events"] == 0 and env_after["pending_sessions"] == 0
+    assert cl.post(f"/api/projects/{env}/analyze", headers=user).status_code == 400
+    # @environment still supports manual curation via temporary write grant + global read
+    cl.post(f"/api/projects/{env}/write-grant", headers=user, json={"duration_minutes": 15}).raise_for_status()
+    cl.post(
+        "/api/knowledge/write",
+        headers=user,
+        json={
+            "repository": "@environment",
+            "action": "write",
+            "path": "operations/shared.md",
+            "markdown": "# 全组织共享规范\n\n统一使用内网镜像源。\n",
+        },
+    ).raise_for_status()
+    assert "operations/shared.md" in cl.get(f"/api/projects/{env}/knowledge", headers=user).json()["files"]
 
     assert cl.put(f"/api/orgs/{org}/accounts/{account}?enabled=false", headers=admin).status_code == 200
     assert cl.get("/api/me", headers=user).status_code == 401

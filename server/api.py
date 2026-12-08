@@ -835,6 +835,8 @@ def analyze(id: UUID, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"], True)
         require_access(c, id, u["id"], "approve")
+        if p["remote"] == "@environment":
+            raise HTTPException(400, "全组织共享库仅支持人工维护（临时授权整理），不支持轨迹分析")
         end = coverage(c, p)
         start = p["cursor"]
         if end <= start:
