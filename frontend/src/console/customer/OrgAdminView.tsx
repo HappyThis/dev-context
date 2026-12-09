@@ -840,6 +840,7 @@ export function OrgAdminView({
                 知识库名称
                 <input
                   type="text"
+                  autoFocus
                   required
                   maxLength={60}
                   placeholder="例如：运维发布规范、临床合规手册"
