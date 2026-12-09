@@ -713,3 +713,374 @@ def test_device_session_sliding_renewal_and_bearer_logout(client):
     cl.post("/api/logout", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
     assert cl.get("/api/me", headers={"Authorization": f"Bearer {pair_dev_tok}"}).status_code == 401
     assert cl.get("/api/me", headers={"Authorization": f"Bearer {pwd_dev_tok}"}).status_code == 200
+
+
+def test_org_admin_delegation_anti_coup_and_member_governance(client):
+    cl = client
+    admin = auth(cl, "admin@localhost", "integration-password")
+    org = cl.post("/api/orgs", json={"name": "gov-org"}, headers=admin).json()["id"]
+    other_org = cl.post("/api/orgs", json={"name": "gov-other"}, headers=admin).json()["id"]
+
+    r_alice = cl.post(
+        f"/api/orgs/{org}/accounts",
+        json={"email": "alice-gov@example.test", "org_role": "org_admin"},
+        headers=admin,
+    )
+    assert r_alice.status_code == 201
+    alice_id = r_alice.json()["id"]
+    alice = auth(cl, "alice-gov@example.test", r_alice.json()["initial_password"])
+
+    r_bob = cl.post(
+        f"/api/orgs/{org}/accounts",
+        json={"email": "bob-gov@example.test"},
+        headers=admin,
+    )
+    bob_id = r_bob.json()["id"]
+    bob = auth(cl, "bob-gov@example.test", r_bob.json()["initial_password"])
+
+    r_mallory = cl.post(
+        f"/api/orgs/{other_org}/accounts",
+        json={"email": "mallory-gov@example.test", "org_role": "org_admin"},
+        headers=admin,
+    )
+    mallory = auth(cl, "mallory-gov@example.test", r_mallory.json()["initial_password"])
+
+    # Role visibility + automatic @environment approve for org_admin
+    assert cl.get("/api/me", headers=alice).json()["org_role"] == "org_admin"
+    assert cl.get("/api/me", headers=bob).json()["org_role"] == "member"
+    assert cl.get("/api/org/overview", headers=bob).status_code == 403
+    alice_projs = {p["remote"]: p for p in cl.get("/api/projects", headers=alice).json()}
+    assert alice_projs["@environment"]["can_approve"] is True
+
+    # Member lifecycle by org_admin: create, reset password, disable/enable
+    r_charlie = cl.post(
+        "/api/org/accounts",
+        json={"email": "charlie-gov@example.test"},
+        headers=alice,
+    )
+    assert r_charlie.status_code == 201
+    charlie_id = r_charlie.json()["id"]
+    charlie_old = auth(cl, "charlie-gov@example.test", r_charlie.json()["initial_password"])
+
+    r_reset = cl.post(f"/api/org/accounts/{charlie_id}/reset-password", headers=alice)
+    assert r_reset.status_code == 200
+    assert cl.get("/api/me", headers=charlie_old).status_code == 401
+    charlie_new = auth(cl, "charlie-gov@example.test", r_reset.json()["initial_password"])
+    assert cl.get("/api/me", headers=charlie_new).status_code == 200
+
+    cl.put(
+        f"/api/org/accounts/{charlie_id}/enabled",
+        json={"enabled": False},
+        headers=alice,
+    ).raise_for_status()
+    assert cl.get("/api/me", headers=charlie_new).status_code == 401
+    cl.put(
+        f"/api/org/accounts/{charlie_id}/enabled",
+        json={"enabled": True},
+        headers=alice,
+    ).raise_for_status()
+
+    # Cross-org isolation: mallory cannot touch charlie or bob
+    assert (
+        cl.put(
+            f"/api/org/accounts/{charlie_id}/enabled",
+            json={"enabled": False},
+            headers=mallory,
+        ).status_code
+        == 404
+    )
+
+    # Sole org_admin cannot self-resign
+    assert (
+        cl.put(
+            f"/api/org/accounts/{alice_id}/org-role",
+            json={"org_role": "member"},
+            headers=alice,
+        ).status_code
+        == 409
+    )
+
+    # Promote bob -> org_admin
+    cl.put(
+        f"/api/org/accounts/{bob_id}/org-role",
+        json={"org_role": "org_admin"},
+        headers=alice,
+    ).raise_for_status()
+    assert cl.get("/api/org/overview", headers=bob).status_code == 200
+
+    # Anti-coup: bob cannot demote, disable, or reset password of alice
+    assert (
+        cl.put(
+            f"/api/org/accounts/{alice_id}/org-role",
+            json={"org_role": "member"},
+            headers=bob,
+        ).status_code
+        == 403
+    )
+    assert (
+        cl.put(
+            f"/api/org/accounts/{alice_id}/enabled",
+            json={"enabled": False},
+            headers=bob,
+        ).status_code
+        == 403
+    )
+    assert (
+        cl.post(f"/api/org/accounts/{alice_id}/reset-password", headers=bob).status_code == 403
+    )
+
+    # Self-resign succeeds when >= 2 enabled org_admins exist
+    cl.put(
+        f"/api/org/accounts/{alice_id}/org-role",
+        json={"org_role": "member"},
+        headers=alice,
+    ).raise_for_status()
+    assert cl.get("/api/me", headers=alice).json()["org_role"] == "member"
+    assert cl.get("/api/org/overview", headers=alice).status_code == 403
+
+    # Platform admin fallback can revoke bob and re-appoint alice
+    cl.put(
+        f"/api/orgs/{org}/accounts/{bob_id}/org-role",
+        json={"org_role": "member"},
+        headers=admin,
+    ).raise_for_status()
+    assert cl.get("/api/org/overview", headers=bob).status_code == 403
+    cl.put(
+        f"/api/orgs/{org}/accounts/{alice_id}/org-role",
+        json={"org_role": "org_admin"},
+        headers=admin,
+    ).raise_for_status()
+    assert cl.get("/api/org/overview", headers=alice).status_code == 200
+
+
+def test_org_admin_multi_library_default_access_and_batch_manifests(client):
+    cl = client
+    admin = auth(cl, "admin@localhost", "integration-password")
+    org = cl.post("/api/orgs", json={"name": "multi-lib-org"}, headers=admin).json()["id"]
+
+    r_oa = cl.post(
+        f"/api/orgs/{org}/accounts",
+        json={"email": "oa-ml@example.test", "org_role": "org_admin"},
+        headers=admin,
+    )
+    oa = auth(cl, "oa-ml@example.test", r_oa.json()["initial_password"])
+
+    r_mem = cl.post(
+        f"/api/orgs/{org}/accounts",
+        json={"email": "mem-ml@example.test"},
+        headers=admin,
+    )
+    mem_id = r_mem.json()["id"]
+    mem = auth(cl, "mem-ml@example.test", r_mem.json()["initial_password"])
+
+    # Cannot duplicate built-in @environment
+    assert (
+        cl.post(
+            "/api/org/libraries/shared",
+            json={"slug": "environment", "display_name": "重复环境", "default_access": "read"},
+            headers=oa,
+        ).status_code
+        == 409
+    )
+
+    # Create 2 non-repo libraries: one org-readable, one restricted (default_access='none')
+    ops = cl.post(
+        "/api/org/libraries/shared",
+        json={"slug": "ops-guide", "display_name": "运维手册", "default_access": "read"},
+        headers=oa,
+    )
+    assert ops.status_code == 201, ops.text
+    ops_id = ops.json()["id"]
+    assert ops.json()["remote"] == "@ops-guide"
+
+    sec = cl.post(
+        "/api/org/libraries/shared",
+        json={"slug": "@sec-internal", "display_name": "安全内部库", "default_access": "none"},
+        headers=oa,
+    )
+    assert sec.status_code == 201, sec.text
+    sec_id = sec.json()["id"]
+
+    # Non-repo libraries reject trace analysis
+    assert cl.post(f"/api/projects/{ops_id}/analyze", headers=oa).status_code == 400
+
+    # Regular member sees @environment & @ops-guide, NOT @sec-internal
+    mem_remotes = {p["remote"] for p in cl.get("/api/projects", headers=mem).json()}
+    assert "@environment" in mem_remotes
+    assert "@ops-guide" in mem_remotes
+    assert "@sec-internal" not in mem_remotes
+
+    # Write one doc to @ops-guide and one to @sec-internal via temporary write grants
+    for lib_id, remote, name, desc in [
+        (ops_id, "@ops-guide", "release-checklist", "发布前检查清单与灰度规则"),
+        (sec_id, "@sec-internal", "incident-runbook", "安全事件应急响应手册"),
+    ]:
+        cl.post(
+            f"/api/projects/{lib_id}/write-grant",
+            json={"duration_minutes": 30},
+            headers=oa,
+        ).raise_for_status()
+        cl.post(
+            "/api/knowledge/write",
+            json={
+                "project": remote,
+                "action": "write",
+                "path": f"guides/{name}.md",
+                "markdown": skill_doc(name, desc, f"# {desc}\n\n关键步骤"),
+            },
+            headers=oa,
+        ).raise_for_status()
+
+    # Batch manifests: member only gets @ops-guide before explicit read grant on @sec-internal
+    m1 = cl.get("/api/knowledge/manifests", headers=mem).json()["libraries"]
+    m1_repos = {item["repository"]: item for item in m1}
+    assert "@ops-guide" in m1_repos and "release-checklist" in m1_repos["@ops-guide"]["formatted"]
+    assert "@sec-internal" not in m1_repos
+
+    # Grant member explicit 'read' on @sec-internal -> now visible in both /api/projects & /api/knowledge/manifests
+    cl.put(
+        f"/api/org/libraries/{sec_id}/access",
+        json={"roles": {mem_id: "read"}},
+        headers=oa,
+    ).raise_for_status()
+    m2_repos = {
+        item["repository"]: item
+        for item in cl.get("/api/knowledge/manifests", headers=mem).json()["libraries"]
+    }
+    assert "@sec-internal" in m2_repos and "incident-runbook" in m2_repos["@sec-internal"]["formatted"]
+
+    # Emergency write-grant revoke by org_admin
+    cl.delete(f"/api/org/libraries/{ops_id}/write-grant", headers=oa).raise_for_status()
+    blocked_write = cl.post(
+        "/api/knowledge/write",
+        json={
+            "project": "@ops-guide",
+            "action": "write",
+            "path": "guides/after-revoke.md",
+            "markdown": skill_doc("after-revoke", "测试收回锁", "# 测试"),
+        },
+        headers=oa,
+    )
+    assert blocked_write.status_code == 403
+
+    # Built-in @environment cannot be deleted; custom @sec-internal CAN be deleted
+    env_id = next(
+        lib["id"]
+        for lib in cl.get("/api/org/overview", headers=oa).json()["libraries"]
+        if lib["remote"] == "@environment"
+    )
+    assert cl.delete(f"/api/org/libraries/{env_id}", headers=oa).status_code == 400
+    assert cl.delete(f"/api/org/libraries/{sec_id}", headers=oa).status_code == 200
+    remaining = {p["remote"] for p in cl.get("/api/projects", headers=mem).json()}
+    assert "@sec-internal" not in remaining
+
+
+def test_org_admin_precreate_project_and_custom_capacity_limits(client, monkeypatch):
+    cl = client
+    monkeypatch.delenv("DEVCONTEXT_KNOWLEDGE_BYTES", raising=False)
+    admin = auth(cl, "admin@localhost", "integration-password")
+    org = cl.post("/api/orgs", json={"name": "cap-org"}, headers=admin).json()["id"]
+
+    r_oa = cl.post(
+        f"/api/orgs/{org}/accounts",
+        json={"email": "oa-cap@example.test", "org_role": "org_admin"},
+        headers=admin,
+    )
+    oa_id = r_oa.json()["id"]
+    oa = auth(cl, "oa-cap@example.test", r_oa.json()["initial_password"])
+
+    # Out-of-range org default limits rejected; 32 KB accepted
+    assert (
+        cl.put("/api/org/settings", json={"default_knowledge_bytes": 16384}, headers=oa).status_code
+        == 422
+    )
+    assert (
+        cl.put(
+            "/api/org/settings", json={"default_knowledge_bytes": 512 * 1024}, headers=oa
+        ).status_code
+        == 422
+    )
+    cl.put(
+        "/api/org/settings", json={"default_knowledge_bytes": 32768}, headers=oa
+    ).raise_for_status()
+
+    # Pre-create two Git-bound libraries: one custom 128 KB, one inheriting org default (32 KB)
+    pay = cl.post(
+        "/api/org/libraries/project",
+        json={"remote": "git@example.com:team/payments.git", "byte_limit": 131072},
+        headers=oa,
+    )
+    assert pay.status_code == 201, pay.text
+    pay_id = pay.json()["id"]
+
+    bill = cl.post(
+        "/api/org/libraries/project",
+        json={"remote": "https://example.com/team/billing.git"},
+        headers=oa,
+    )
+    assert bill.status_code == 201, bill.text
+    bill_id = bill.json()["id"]
+
+    libs = {lib["id"]: lib for lib in cl.get("/api/org/overview", headers=oa).json()["libraries"]}
+    assert libs[pay_id]["effective_limit"] == 131072
+    assert libs[bill_id]["effective_limit"] == 32768
+
+    # Trace ingestion binds to pre-created project without creating a duplicate row
+    cl.post(
+        "/api/traces",
+        headers=oa,
+        json={
+            "remotes": ["https://example.com/team/payments.git"],
+            "kind": "UserPromptSubmit",
+            "session_id": "precreate-s1",
+            "event_id": "precreate-e1",
+            "occurred_at": "2026-12-09T10:00:00Z",
+            "body": {"prompt": "check payment settlement"},
+        },
+    ).raise_for_status()
+    with core.connect() as c:
+        rows = c.execute(
+            "SELECT id FROM projects WHERE org=%s AND remote='example.com/team/payments'",
+            (org,),
+        ).fetchall()
+    assert len(rows) == 1 and str(rows[0]["id"]) == pay_id
+
+    # Clear custom byte_limit -> falls back to org default 32 KB; verify write enforcement
+    cl.put(
+        f"/api/org/libraries/{pay_id}",
+        json={"clear_byte_limit": True},
+        headers=oa,
+    ).raise_for_status()
+    cl.put(
+        f"/api/org/libraries/{pay_id}/access",
+        json={"roles": {oa_id: "approve"}},
+        headers=oa,
+    ).raise_for_status()
+    cl.post(
+        f"/api/projects/{pay_id}/write-grant",
+        json={"duration_minutes": 30},
+        headers=oa,
+    ).raise_for_status()
+
+    body_33kb = skill_doc("big-doc", "容量测试文档", "# Big\n\n" + ("a" * 34000))
+    over = cl.post(
+        "/api/knowledge/write",
+        json={"project": "https://example.com/team/payments.git", "action": "write", "path": "runtime/big-doc.md", "markdown": body_33kb},
+        headers=oa,
+    )
+    assert over.status_code == 409
+    assert over.json()["detail"]["limit_bytes"] == 32768
+
+    # Raise per-project limit to 64 KB -> same 33 KB write now succeeds
+    cl.put(
+        f"/api/org/libraries/{pay_id}",
+        json={"byte_limit": 65536},
+        headers=oa,
+    ).raise_for_status()
+    ok = cl.post(
+        "/api/knowledge/write",
+        json={"project": "https://example.com/team/payments.git", "action": "write", "path": "runtime/big-doc.md", "markdown": body_33kb},
+        headers=oa,
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["limit"] == 65536

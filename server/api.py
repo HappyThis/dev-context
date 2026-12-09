@@ -1,6 +1,7 @@
 import json
 import os
 import secrets
+import shutil
 from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import UUID, uuid4
@@ -17,6 +18,8 @@ from psycopg.types.json import Jsonb
 from .core import (
     ACTIVE_RUN_STATUSES,
     KNOWLEDGE_CATEGORIES,
+    MAX_KNOWLEDGE_BYTES,
+    MIN_KNOWLEDGE_BYTES,
     ROOT,
     active_docs,
     active_knowledge_bytes,
@@ -31,12 +34,14 @@ from .core import (
     files_at,
     format_session_manifest,
     from_archive_path,
+    git_dir,
     is_archive_path,
     is_global_remote,
     knowledge_limit,
     migrate_published_knowledge,
     normalize_remote,
     pending_trace_stats,
+    project_knowledge_limit,
     publish,
     revision_in_history,
     search_archive_docs,
@@ -46,6 +51,7 @@ from .core import (
     valid_path,
     valid_project_active_path,
     valid_project_archive_path,
+    valid_shared_remote,
     validate_skill_markdown,
 )
 
@@ -123,7 +129,7 @@ def user(
     hashed = token_hash(token)
     with connect() as c:
         row = c.execute(
-            """SELECT a.id,a.org,a.email,s.kind,
+            """SELECT a.id,a.org,a.email,a.org_role,s.kind,
                       (s.expires < now() + make_interval(days => %s)) AS should_renew
                  FROM accounts a JOIN sessions s ON s.account=a.id
                 WHERE s.token=%s AND s.expires>now() AND a.enabled""",
@@ -138,11 +144,26 @@ def user(
             )
     if not row:
         raise HTTPException(401, "请登录")
-    return require_console({"id": row["id"], "org": row["org"], "email": row["email"]}, console)
+    return require_console(
+        {
+            "id": row["id"],
+            "org": row["org"],
+            "email": row["email"],
+            "org_role": row["org_role"] if row["org"] is not None else None,
+        },
+        console,
+    )
 
 
 def customer(request: Request):
     return user(request, "customer", allow_legacy_cookie=True)
+
+
+def org_admin(request: Request):
+    u = customer(request)
+    if u.get("org_role") != "org_admin":
+        raise HTTPException(403, "需要组织管理员权限")
+    return u
 
 
 def admin(request: Request):
@@ -187,7 +208,12 @@ def login(body: Login, request: Request, response: Response, console: Console | 
             )
             if console is not None and LEGACY_SESSION_COOKIE in request.cookies:
                 response.delete_cookie(LEGACY_SESSION_COOKIE)
-        return {"token": token, "email": u["email"], "org": u["org"]}
+        return {
+            "token": token,
+            "email": u["email"],
+            "org": u["org"],
+            "org_role": u["org_role"] if u["org"] is not None else None,
+        }
 
 
 class DeviceApproval(BaseModel):
@@ -265,6 +291,23 @@ class Organization(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+def _grant_env_approve_if_org_admin(c, org_id, account_id):
+    env = c.execute(
+        "SELECT id FROM projects WHERE org=%s AND remote='@environment'", (org_id,)
+    ).fetchone()
+    if env:
+        existing = c.execute(
+            "SELECT role FROM reviewers WHERE project=%s AND account=%s",
+            (env["id"], account_id),
+        ).fetchone()
+        if not existing or existing["role"] != "none":
+            c.execute(
+                """INSERT INTO reviewers(project,account,role) VALUES(%s,%s,'approve')
+                   ON CONFLICT(project,account) DO UPDATE SET role='approve'""",
+                (env["id"], account_id),
+            )
+
+
 @api.post("/api/orgs", status_code=201)
 def add_org(body: Organization, u=Depends(admin)):
     if not body.name.strip():
@@ -272,11 +315,12 @@ def add_org(body: Organization, u=Depends(admin)):
     try:
         with connect() as c:
             org = c.execute(
-                "INSERT INTO orgs VALUES(%s,%s) RETURNING *",
+                "INSERT INTO orgs(id,name) VALUES(%s,%s) RETURNING *",
                 (uuid4(), body.name.strip()),
             ).fetchone()
             c.execute(
-                "INSERT INTO projects(id,org,remote) VALUES(%s,%s,'@environment')",
+                """INSERT INTO projects(id,org,remote,kind,display_name,default_access)
+                   VALUES(%s,%s,'@environment','shared','开发环境','read')""",
                 (uuid4(), org["id"]),
             )
             return org
@@ -288,7 +332,8 @@ def add_org(body: Organization, u=Depends(admin)):
 def accounts(org: UUID, u=Depends(admin)):
     with connect() as c:
         return c.execute(
-            "SELECT id,email,enabled FROM accounts WHERE org=%s ORDER BY email", (org,)
+            "SELECT id,email,enabled,org_role FROM accounts WHERE org=%s ORDER BY (org_role='org_admin') DESC, email",
+            (org,),
         ).fetchall()
 
 
@@ -299,7 +344,7 @@ def search_accounts(q: str = Query(min_length=1, max_length=254), u=Depends(admi
         return []
     with connect() as c:
         return c.execute(
-            """SELECT a.id,a.email,a.enabled,o.id AS org_id,o.name AS org_name
+            """SELECT a.id,a.email,a.enabled,a.org_role,o.id AS org_id,o.name AS org_name
                FROM accounts a JOIN orgs o ON a.org=o.id
                WHERE strpos(a.email,%s)>0
                ORDER BY (a.email=%s) DESC,a.email LIMIT 50""",
@@ -310,6 +355,7 @@ def search_accounts(q: str = Query(min_length=1, max_length=254), u=Depends(admi
 class Account(BaseModel):
     email: str = Field(pattern=r"^[^\s@]+@[^\s@]+$")
     password: str | None = Field(default=None, min_length=8, max_length=512)
+    org_role: Literal["member", "org_admin"] = "member"
 
 
 @api.post("/api/orgs/{org}/accounts", status_code=201)
@@ -319,13 +365,39 @@ def add_account(org: UUID, body: Account, u=Depends(admin)):
         with connect() as c:
             if not c.execute("SELECT id FROM orgs WHERE id=%s", (org,)).fetchone():
                 raise HTTPException(404, "组织不存在")
+            acc_id = uuid4()
             c.execute(
-                "INSERT INTO accounts VALUES(%s,%s,%s,%s,true)",
-                (uuid4(), org, body.email.lower(), hasher.hash(password)),
+                "INSERT INTO accounts(id,org,email,password,enabled,org_role) VALUES(%s,%s,%s,%s,true,%s)",
+                (acc_id, org, body.email.lower(), hasher.hash(password), body.org_role),
             )
-        return {"email": body.email.lower(), "initial_password": password}
+            if body.org_role == "org_admin":
+                _grant_env_approve_if_org_admin(c, org, acc_id)
+        return {
+            "id": acc_id,
+            "email": body.email.lower(),
+            "org_role": body.org_role,
+            "initial_password": password,
+        }
     except UniqueViolation:
         raise HTTPException(409, "邮箱已存在")
+
+
+class OrgRoleChange(BaseModel):
+    org_role: Literal["member", "org_admin"]
+
+
+@api.put("/api/orgs/{org}/accounts/{account}/org-role")
+def admin_set_org_role(org: UUID, account: UUID, body: OrgRoleChange, u=Depends(admin)):
+    with connect() as c:
+        row = c.execute(
+            "UPDATE accounts SET org_role=%s WHERE id=%s AND org=%s RETURNING id,email,org_role",
+            (body.org_role, account, org),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "账号不存在")
+        if body.org_role == "org_admin":
+            _grant_env_approve_if_org_admin(c, org, account)
+    return row
 
 
 @api.put("/api/orgs/{org}/accounts/{account}")
@@ -413,16 +485,20 @@ def ingest(e: Event, u=Depends(customer)):
 
 ACCESS_LEVEL = {"none": 0, "read": 1, "approve": 2}
 ACCESS_MESSAGE = {
-    "read": "你没有这个知识库的阅读权限，请联系平台管理员。",
-    "approve": "你没有这个知识库的准入审批权限，请联系平台管理员。",
+    "read": "你没有这个知识库的阅读权限，请联系组织管理员或平台管理员。",
+    "approve": "你没有这个知识库的准入审批权限，请联系组织管理员或平台管理员。",
 }
 
 
 def access_role(c, project, actor):
     row = c.execute(
-        "SELECT role FROM reviewers WHERE project=%s AND account=%s", (project, actor)
+        """SELECT coalesce(r.role, p.default_access) AS role
+             FROM projects p
+             LEFT JOIN reviewers r ON r.project=p.id AND r.account=%s
+            WHERE p.id=%s""",
+        (actor, project),
     ).fetchone()
-    return row["role"] if row else "read"
+    return row["role"] if row else "none"
 
 
 def require_access(c, project, actor, minimum):
@@ -441,11 +517,12 @@ def active_write_grant(c, project, actor=None):
                    g.granted_by AS granted_by_id, granter.email AS granted_by_email,
                    g.note, g.created, g.expires_at
             FROM knowledge_write_grants g
+            JOIN projects p ON p.id = g.project
             JOIN accounts target ON target.id = g.account
             JOIN accounts granter ON granter.id = g.granted_by
             LEFT JOIN reviewers r ON r.project = g.project AND r.account = g.account
             WHERE g.project=%s AND g.revoked_at IS NULL AND g.expires_at > now()
-              AND target.enabled AND coalesce(r.role, 'read') <> 'none'{extra}
+              AND target.enabled AND coalesce(r.role, p.default_access) <> 'none'{extra}
             ORDER BY g.created DESC LIMIT 1""",
         params,
     ).fetchone()
@@ -455,29 +532,34 @@ class AccessChanges(BaseModel):
     roles: dict[UUID, Literal["none", "read", "approve"]]
 
 
+def _apply_access_changes(c, org: UUID, p: dict, roles: dict[UUID, Literal["none", "read", "approve"]]):
+    default_role = p.get("default_access") or "read"
+    for account, role in roles.items():
+        if not c.execute(
+            "SELECT id FROM accounts WHERE id=%s AND org=%s AND enabled FOR SHARE",
+            (account, org),
+        ).fetchone():
+            raise HTTPException(422, "请为本组织已启用的成员设置权限")
+        if role == default_role:
+            c.execute("DELETE FROM reviewers WHERE project=%s AND account=%s", (p["id"], account))
+        else:
+            c.execute(
+                """INSERT INTO reviewers(project,account,role) VALUES(%s,%s,%s)
+                   ON CONFLICT(project,account) DO UPDATE SET role=excluded.role""",
+                (p["id"], account, role),
+            )
+        if role == "none":
+            c.execute(
+                "UPDATE knowledge_write_grants SET revoked_at=now() WHERE project=%s AND account=%s AND revoked_at IS NULL",
+                (p["id"], account),
+            )
+
+
 @api.put("/api/orgs/{org}/projects/{id}/access")
 def set_access(org: UUID, id: UUID, body: AccessChanges, u=Depends(admin)):
     with connect() as c:
-        scoped(c, id, org, True)
-        for account, role in body.roles.items():
-            if not c.execute(
-                "SELECT id FROM accounts WHERE id=%s AND org=%s AND enabled FOR SHARE",
-                (account, org),
-            ).fetchone():
-                raise HTTPException(422, "请为本组织已启用的成员设置权限")
-            if role == "read":
-                c.execute("DELETE FROM reviewers WHERE project=%s AND account=%s", (id, account))
-            else:
-                c.execute(
-                    """INSERT INTO reviewers(project,account,role) VALUES(%s,%s,%s)
-                       ON CONFLICT(project,account) DO UPDATE SET role=excluded.role""",
-                    (id, account, role),
-                )
-            if role == "none":
-                c.execute(
-                    "UPDATE knowledge_write_grants SET revoked_at=now() WHERE project=%s AND account=%s AND revoked_at IS NULL",
-                    (id, account),
-                )
+        p = scoped(c, id, org, True)
+        _apply_access_changes(c, org, p, body.roles)
     return {"saved": True}
 
 
@@ -539,21 +621,23 @@ def load_archive_meta(c, project_id) -> dict[str, dict]:
 def org_libraries(org: UUID, u=Depends(admin)):
     with connect() as c:
         rows = c.execute(
-            """SELECT p.id,p.remote,p.head,
+            """SELECT p.id,p.org,p.remote,p.kind,p.display_name,p.default_access,p.byte_limit,p.head,
                       ARRAY(SELECT account FROM reviewers WHERE project=p.id AND role='approve') AS reviewers,
                       COALESCE((SELECT jsonb_object_agg(account,role) FROM reviewers WHERE project=p.id),'{}'::jsonb) AS roles
-               FROM projects p WHERE p.org=%s ORDER BY p.remote""",
+               FROM projects p WHERE p.org=%s
+               ORDER BY (p.remote='@environment') DESC, (p.kind='shared') DESC, p.remote""",
             (org,),
         ).fetchall()
-    limit = knowledge_limit()
+        limits = {row["id"]: project_knowledge_limit(c, row) for row in rows}
     for row in rows:
-        is_global = is_global_remote(row["remote"])
+        is_global = is_global_remote(row["remote"]) or row["kind"] == "shared"
         docs = files_at(row["id"], row["head"])
         row["bytes"] = active_knowledge_bytes(docs, is_global=is_global)
         row["active_count"] = len(active_docs(docs, is_global=is_global))
         row["archive_count"] = 0 if is_global else len(archive_docs(docs))
-        row["limit"] = None if is_global else limit
+        row["limit"] = limits[row["id"]]
         row.pop("head", None)
+        row.pop("org", None)
     return rows
 
 
@@ -561,19 +645,24 @@ def org_libraries(org: UUID, u=Depends(admin)):
 def admin_knowledge(org: UUID, id: UUID, u=Depends(admin)):
     with connect() as c:
         project = scoped(c, id, org)
-        is_global = is_global_remote(project["remote"])
+        is_global = is_global_remote(project["remote"]) or project.get("kind") == "shared"
         pinned = set() if is_global else load_pinned_paths(c, id)
         arch_meta = {} if is_global else load_archive_meta(c, id)
+        limit = project_knowledge_limit(c, project)
     files = files_at(id, project["head"])
     return {
         "remote": project["remote"],
+        "kind": project["kind"],
+        "display_name": project["display_name"],
+        "default_access": project["default_access"],
+        "byte_limit": project["byte_limit"],
         "is_global": is_global,
         "head": project["head"],
         "files": files,
         "active_docs": build_manifest(files, is_global=is_global, pinned=pinned),
         "archive_docs": [] if is_global else search_archive_docs(files, arch_meta, limit=50),
         "bytes": active_knowledge_bytes(files, is_global=is_global),
-        "limit": None if is_global else knowledge_limit(),
+        "limit": limit,
         "categories": list(KNOWLEDGE_CATEGORIES),
     }
 
@@ -582,7 +671,8 @@ def admin_knowledge(org: UUID, id: UUID, u=Depends(admin)):
 def projects(u=Depends(customer)):
     with connect() as c:
         rows = c.execute(
-            """SELECT p.id,p.org,p.remote,p.cursor,coalesce(assignment.role,'read') AS access,
+            """SELECT p.id,p.org,p.remote,p.kind,p.display_name,p.default_access,p.byte_limit,p.cursor,
+                      coalesce(assignment.role, p.default_access) AS access,
                       CASE WHEN assignment.role='approve' THEN p.current_run END AS current_run,
                       p.head,
                       (assignment.role IS NOT DISTINCT FROM 'approve') AS can_approve,
@@ -595,14 +685,13 @@ def projects(u=Depends(customer)):
                FROM projects p
                LEFT JOIN runs r ON r.id=p.current_run
                LEFT JOIN reviewers assignment ON assignment.project=p.id AND assignment.account=%s
-               WHERE p.org=%s AND assignment.role IS DISTINCT FROM 'none'
-               ORDER BY pending DESC, p.remote""",
+               WHERE p.org=%s AND coalesce(assignment.role, p.default_access) <> 'none'
+               ORDER BY pending DESC, (p.remote='@environment') DESC, (p.kind='shared') DESC, p.remote""",
             (u["id"], u["org"]),
         ).fetchall()
-        limit = knowledge_limit()
         result = []
         for row in rows:
-            is_global = is_global_remote(row["remote"])
+            is_global = is_global_remote(row["remote"]) or row["kind"] == "shared"
             stats = (
                 pending_trace_stats(c, row)
                 if (row["can_approve"] and not is_global)
@@ -617,6 +706,10 @@ def projects(u=Depends(customer)):
                 {
                     "id": row["id"],
                     "remote": row["remote"],
+                    "kind": row["kind"],
+                    "display_name": row["display_name"],
+                    "default_access": row["default_access"],
+                    "byte_limit": row["byte_limit"],
                     "access": row["access"],
                     "current_run": row["current_run"],
                     "head": row["head"],
@@ -633,7 +726,7 @@ def projects(u=Depends(customer)):
                     "active_count": active_count,
                     "archive_count": archive_count,
                     "knowledge_bytes": active_knowledge_bytes(files, is_global=is_global),
-                    "knowledge_limit": None if is_global else limit,
+                    "knowledge_limit": project_knowledge_limit(c, row),
                     "active_grant": grant,
                 }
             )
@@ -648,7 +741,7 @@ def knowledge(id: UUID, u=Depends(customer)):
         if ACCESS_LEVEL[role] < ACCESS_LEVEL["read"]:
             raise HTTPException(403, ACCESS_MESSAGE["read"])
         can_approve = role == "approve"
-        is_global = is_global_remote(p["remote"])
+        is_global = is_global_remote(p["remote"]) or p.get("kind") == "shared"
         stats = (
             pending_trace_stats(c, p)
             if (can_approve and not is_global)
@@ -658,16 +751,21 @@ def knowledge(id: UUID, u=Depends(customer)):
         in_progress = active_approval_run(c, id) if not is_global else None
         pinned = set() if is_global else load_pinned_paths(c, id)
         arch_meta = {} if is_global else load_archive_meta(c, id)
+        limit = project_knowledge_limit(c, p)
     files = files_at(id, p["head"])
     return {
         "head": p["head"],
+        "kind": p["kind"],
+        "display_name": p["display_name"],
+        "default_access": p["default_access"],
+        "byte_limit": p["byte_limit"],
         "is_global": is_global,
         "files": files,
         "active_docs": build_manifest(files, is_global=is_global, pinned=pinned),
         "archive_docs": [] if is_global else search_archive_docs(files, arch_meta, limit=50),
         "pinned_paths": sorted(pinned),
         "bytes": active_knowledge_bytes(files, is_global=is_global),
-        "limit": None if is_global else knowledge_limit(),
+        "limit": limit,
         "categories": list(KNOWLEDGE_CATEGORIES),
         "pending_events": stats["events"],
         "pending_sessions": stats["sessions"],
@@ -779,7 +877,8 @@ def manual_restore(id: UUID, body: RestoreActionRequest, u=Depends(customer)):
         merged = dict(docs)
         merged.pop(arch_path, None)
         merged[active_path] = docs[arch_path]
-        if active_knowledge_bytes(merged, is_global=False) > knowledge_limit():
+        limit = project_knowledge_limit(c, p)
+        if limit is not None and active_knowledge_bytes(merged, is_global=False) > limit:
             raise HTTPException(
                 409,
                 "常用区已达精炼上限，请先将其他低频文档归档或使用临时授权整理后再恢复",
@@ -847,6 +946,8 @@ def _resolve_repo_param(repository: str | None, project: str | None) -> str:
     if not raw:
         raise HTTPException(422, "缺少知识库标识（project 或 repository）")
     if is_global_remote(raw):
+        if not valid_shared_remote(raw):
+            raise HTTPException(422, "无效的通用知识库标识，须为 @ 后接小写字母、数字、下划线或连字符")
         return raw
     try:
         return normalize_remote(raw)
@@ -860,16 +961,16 @@ def gateway_knowledge_manifest(
     project: str | None = None,
     u=Depends(customer),
 ):
-    """Uniform SessionStart manifest for both project libraries and @environment (active docs only)."""
+    """Uniform SessionStart manifest for any single library (active docs only)."""
     remote = _resolve_repo_param(repository, project)
     with connect() as c:
         p = c.execute(
             "SELECT * FROM projects WHERE org=%s AND remote=%s", (u["org"], remote)
         ).fetchone()
         if not p:
-            return {"repository": remote, "head": "", "items": [], "formatted": ""}
+            return {"repository": remote, "display_name": "", "kind": "shared" if is_global_remote(remote) else "project", "head": "", "items": [], "formatted": ""}
         require_access(c, p["id"], u["id"], "read")
-    is_global = is_global_remote(p["remote"])
+    is_global = is_global_remote(p["remote"]) or p.get("kind") == "shared"
     docs = files_at(p["id"], p["head"])
     items = [
         {"path": item["path"], "name": item["name"], "description": item["description"]}
@@ -877,10 +978,63 @@ def gateway_knowledge_manifest(
     ]
     return {
         "repository": p["remote"],
+        "display_name": p["display_name"],
+        "kind": p["kind"],
         "head": p["head"],
         "items": items,
         "formatted": format_session_manifest(items),
     }
+
+
+@api.get("/api/knowledge/manifests")
+def gateway_knowledge_manifests(
+    repository: list[str] = Query(default=[]),
+    u=Depends(customer),
+):
+    """Batch SessionStart manifest: all accessible non-repo libraries plus matching Git repo libraries."""
+    normalized_repos: list[str] = []
+    for raw in repository:
+        raw = (raw or "").strip()
+        if not raw or is_global_remote(raw):
+            continue
+        try:
+            norm = normalize_remote(raw)
+        except ValueError:
+            continue
+        if norm not in normalized_repos:
+            normalized_repos.append(norm)
+
+    with connect() as c:
+        rows = c.execute(
+            """SELECT p.id, p.remote, p.kind, p.display_name, p.head
+                 FROM projects p
+                 LEFT JOIN reviewers r ON r.project=p.id AND r.account=%s
+                WHERE p.org=%s
+                  AND coalesce(r.role, p.default_access) <> 'none'
+                  AND (p.kind='shared' OR p.remote = ANY(%s))
+                ORDER BY (p.remote='@environment') DESC, (p.kind='shared') DESC, p.remote""",
+            (u["id"], u["org"], normalized_repos),
+        ).fetchall()
+
+    libraries = []
+    for p in rows:
+        is_global = is_global_remote(p["remote"]) or p.get("kind") == "shared"
+        docs = files_at(p["id"], p["head"])
+        items = [
+            {"path": item["path"], "name": item["name"], "description": item["description"]}
+            for item in build_manifest(docs, is_global=is_global)
+        ]
+        libraries.append(
+            {
+                "repository": p["remote"],
+                "display_name": p["display_name"] or p["remote"],
+                "kind": p["kind"],
+                "head": p["head"],
+                "items": items,
+                "formatted": format_session_manifest(items),
+            }
+        )
+    return {"libraries": libraries}
 
 
 @api.get("/api/knowledge/files")
@@ -982,12 +1136,12 @@ def get_write_grant(id: UUID, u=Depends(customer)):
         grant = active_write_grant(c, id)
         in_progress = active_approval_run(c, id) if not is_global_remote(p["remote"]) else None
         members = c.execute(
-            """SELECT a.id, a.email, coalesce(r.role, 'read') AS access
+            """SELECT a.id, a.email, coalesce(r.role, %s) AS access
                FROM accounts a
                LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
-               WHERE a.org=%s AND a.enabled AND coalesce(r.role, 'read') <> 'none'
+               WHERE a.org=%s AND a.enabled AND coalesce(r.role, %s) <> 'none'
                ORDER BY (a.id=%s) DESC, a.email""",
-            (id, p["org"], u["id"]),
+            (p["default_access"], id, p["org"], p["default_access"], u["id"]),
         ).fetchall()
     return {
         "active_grant": grant,
@@ -1015,11 +1169,11 @@ def create_write_grant(id: UUID, body: TemporaryWriteGrantRequest, u=Depends(cus
                 "当前已有生效中的临时写入授权，请先撤销后再重新申请",
             )
         member = c.execute(
-            """SELECT a.id, a.email, a.enabled, coalesce(r.role, 'read') AS access
+            """SELECT a.id, a.email, a.enabled, coalesce(r.role, %s) AS access
                FROM accounts a
                LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
                WHERE a.id=%s AND a.org=%s FOR SHARE OF a""",
-            (id, target_account, p["org"]),
+            (p["default_access"], id, target_account, p["org"]),
         ).fetchone()
         if not member or not member["enabled"] or member["access"] == "none":
             raise HTTPException(422, "只能向本组织已启用且有访问权限的成员授予临时整理权限")
@@ -1151,9 +1305,9 @@ def write_knowledge(body: KnowledgeWrite, u=Depends(customer)):
             else:
                 merged[k] = v
 
-        limit = knowledge_limit()
+        limit = project_knowledge_limit(c, p)
         used = active_knowledge_bytes(merged, is_global=is_global)
-        if not is_global and used > limit:
+        if not is_global and limit is not None and used > limit:
             current_files = [
                 {
                     "path": path,
@@ -1162,10 +1316,11 @@ def write_knowledge(body: KnowledgeWrite, u=Depends(customer)):
                 }
                 for path, text in sorted(active_docs(docs, is_global=False).items())
             ]
+            limit_kb = round(limit / 1024)
             raise HTTPException(
                 409,
                 detail={
-                    "message": f"写入后项目常用区将达到 {used} 字节，超出 64 KB（{limit} 字节）精炼上限。",
+                    "message": f"写入后项目常用区将达到 {used} 字节，超出 {limit_kb} KB（{limit} 字节）精炼上限。",
                     "used_bytes": active_knowledge_bytes(docs, is_global=False),
                     "projected_bytes": used,
                     "limit_bytes": limit,
@@ -1220,8 +1375,8 @@ def analyze(id: UUID, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"], True)
         require_access(c, id, u["id"], "approve")
-        if is_global_remote(p["remote"]):
-            raise HTTPException(400, "全组织共享库仅支持人工维护（临时授权整理），不支持轨迹分析")
+        if is_global_remote(p["remote"]) or p.get("kind") == "shared":
+            raise HTTPException(400, "该知识库未绑定代码仓，仅支持人工维护（临时授权整理），不支持轨迹分析")
         if active_write_grant(c, id):
             raise HTTPException(
                 409,
@@ -1488,6 +1643,373 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache"},
     )
+
+
+# ─── Organization Admin (org_admin) Governance Endpoints ───────────────────────
+
+
+class OrgSettingsUpdate(BaseModel):
+    default_knowledge_bytes: int = Field(ge=MIN_KNOWLEDGE_BYTES, le=MAX_KNOWLEDGE_BYTES)
+
+
+class OrgAccountCreate(BaseModel):
+    email: str = Field(pattern=r"^[^\s@]+@[^\s@]+$")
+    password: str | None = Field(default=None, min_length=8, max_length=512)
+
+
+class OrgAccountEnabled(BaseModel):
+    enabled: StrictBool
+
+
+class CreateSharedLibrary(BaseModel):
+    slug: str = Field(min_length=2, max_length=64)
+    display_name: str = Field(min_length=1, max_length=60)
+    default_access: Literal["read", "none"] = "read"
+
+
+class CreateProjectLibrary(BaseModel):
+    remote: str = Field(min_length=3, max_length=300)
+    byte_limit: int | None = Field(
+        default=None, ge=MIN_KNOWLEDGE_BYTES, le=MAX_KNOWLEDGE_BYTES
+    )
+
+
+class UpdateLibrary(BaseModel):
+    display_name: str | None = Field(default=None, max_length=60)
+    default_access: Literal["read", "none"] | None = None
+    byte_limit: int | None = Field(
+        default=None, ge=MIN_KNOWLEDGE_BYTES, le=MAX_KNOWLEDGE_BYTES
+    )
+    clear_byte_limit: bool = False
+
+
+@api.get("/api/org/overview")
+def org_overview(u=Depends(org_admin)):
+    with connect() as c:
+        org = c.execute(
+            "SELECT id, name, default_knowledge_bytes FROM orgs WHERE id=%s", (u["org"],)
+        ).fetchone()
+        if not org:
+            raise HTTPException(404, "组织不存在")
+        members = c.execute(
+            """SELECT id, email, enabled, org_role
+                 FROM accounts
+                WHERE org=%s
+                ORDER BY (org_role='org_admin') DESC, enabled DESC, email""",
+            (u["org"],),
+        ).fetchall()
+        libs = c.execute(
+            """SELECT p.id, p.org, p.remote, p.kind, p.display_name, p.default_access, p.byte_limit, p.head,
+                      ARRAY(SELECT account FROM reviewers WHERE project=p.id AND role='approve') AS reviewers,
+                      COALESCE((SELECT jsonb_object_agg(account,role) FROM reviewers WHERE project=p.id),'{}'::jsonb) AS roles
+                 FROM projects p
+                WHERE p.org=%s
+                ORDER BY (p.remote='@environment') DESC, (p.kind='shared') DESC, p.remote""",
+            (u["org"],),
+        ).fetchall()
+        enriched_libs = []
+        for row in libs:
+            is_global = is_global_remote(row["remote"]) or row["kind"] == "shared"
+            docs = files_at(row["id"], row["head"])
+            grant = active_write_grant(c, row["id"])
+            enriched_libs.append(
+                {
+                    "id": row["id"],
+                    "remote": row["remote"],
+                    "kind": row["kind"],
+                    "display_name": row["display_name"],
+                    "default_access": row["default_access"],
+                    "byte_limit": row["byte_limit"],
+                    "effective_limit": project_knowledge_limit(c, row),
+                    "bytes": active_knowledge_bytes(docs, is_global=is_global),
+                    "active_count": len(active_docs(docs, is_global=is_global)),
+                    "archive_count": 0 if is_global else len(archive_docs(docs)),
+                    "reviewers": row["reviewers"],
+                    "roles": row["roles"],
+                    "active_grant": grant,
+                    "deletable": row["kind"] == "shared" and row["remote"] != "@environment",
+                }
+            )
+    return {
+        "org": org,
+        "me": {"id": u["id"], "email": u["email"], "org_role": u["org_role"]},
+        "limits": {
+            "min_bytes": MIN_KNOWLEDGE_BYTES,
+            "max_bytes": MAX_KNOWLEDGE_BYTES,
+        },
+        "accounts": members,
+        "libraries": enriched_libs,
+    }
+
+
+@api.put("/api/org/settings")
+def update_org_settings(body: OrgSettingsUpdate, u=Depends(org_admin)):
+    with connect() as c:
+        row = c.execute(
+            """UPDATE orgs SET default_knowledge_bytes=%s
+                WHERE id=%s RETURNING id, name, default_knowledge_bytes""",
+            (body.default_knowledge_bytes, u["org"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "组织不存在")
+    return row
+
+
+@api.post("/api/org/accounts", status_code=201)
+def org_add_account(body: OrgAccountCreate, u=Depends(org_admin)):
+    password = body.password or secrets.token_urlsafe(16)
+    email = body.email.strip().lower()
+    try:
+        with connect() as c:
+            acc_id = uuid4()
+            c.execute(
+                "INSERT INTO accounts(id,org,email,password,enabled,org_role) VALUES(%s,%s,%s,%s,true,'member')",
+                (acc_id, u["org"], email, hasher.hash(password)),
+            )
+        return {
+            "id": acc_id,
+            "email": email,
+            "enabled": True,
+            "org_role": "member",
+            "initial_password": password,
+        }
+    except UniqueViolation:
+        raise HTTPException(409, "邮箱已存在")
+
+
+@api.put("/api/org/accounts/{account}/enabled")
+def org_set_account_enabled(account: UUID, body: OrgAccountEnabled, u=Depends(org_admin)):
+    with connect() as c:
+        target = c.execute(
+            "SELECT id, email, enabled, org_role FROM accounts WHERE id=%s AND org=%s FOR UPDATE",
+            (account, u["org"]),
+        ).fetchone()
+        if not target:
+            raise HTTPException(404, "账号不存在")
+        if target["id"] == u["id"]:
+            raise HTTPException(403, "不能停用自己的账号")
+        if target["org_role"] == "org_admin":
+            raise HTTPException(403, "不能启停其他组织管理员账号，如需调整请联系平台管理员")
+        c.execute("UPDATE accounts SET enabled=%s WHERE id=%s", (body.enabled, account))
+        if not body.enabled:
+            c.execute("DELETE FROM sessions WHERE account=%s", (account,))
+            c.execute(
+                "UPDATE knowledge_write_grants SET revoked_at=now() WHERE account=%s AND revoked_at IS NULL",
+                (account,),
+            )
+    return {"id": account, "enabled": body.enabled}
+
+
+@api.post("/api/org/accounts/{account}/reset-password")
+def org_reset_account_password(account: UUID, u=Depends(org_admin)):
+    password = secrets.token_urlsafe(16)
+    with connect() as c:
+        target = c.execute(
+            "SELECT id, email, org_role FROM accounts WHERE id=%s AND org=%s FOR UPDATE",
+            (account, u["org"]),
+        ).fetchone()
+        if not target:
+            raise HTTPException(404, "账号不存在")
+        if target["id"] == u["id"]:
+            raise HTTPException(400, "请在左下角账号菜单中修改自己的密码")
+        if target["org_role"] == "org_admin":
+            raise HTTPException(403, "不能重置其他组织管理员的密码，如需处理请联系平台管理员")
+        c.execute(
+            "UPDATE accounts SET password=%s WHERE id=%s",
+            (hasher.hash(password), account),
+        )
+        c.execute("DELETE FROM sessions WHERE account=%s", (account,))
+    return {"id": target["id"], "email": target["email"], "initial_password": password}
+
+
+@api.put("/api/org/accounts/{account}/org-role")
+def org_set_account_role(account: UUID, body: OrgRoleChange, u=Depends(org_admin)):
+    with connect() as c:
+        c.execute("SELECT id FROM orgs WHERE id=%s FOR UPDATE", (u["org"],))
+        target = c.execute(
+            "SELECT id, email, enabled, org_role FROM accounts WHERE id=%s AND org=%s FOR UPDATE",
+            (account, u["org"]),
+        ).fetchone()
+        if not target:
+            raise HTTPException(404, "账号不存在")
+        if body.org_role == "org_admin":
+            if not target["enabled"]:
+                raise HTTPException(422, "请先启用该成员账号，再提拔为组织管理员")
+            c.execute(
+                "UPDATE accounts SET org_role='org_admin' WHERE id=%s",
+                (account,),
+            )
+            _grant_env_approve_if_org_admin(c, u["org"], account)
+            return {"id": target["id"], "email": target["email"], "org_role": "org_admin"}
+
+        # Demoting org_admin -> member: self-resign only, and never the last enabled org_admin
+        if target["id"] != u["id"]:
+            raise HTTPException(
+                403,
+                "不能撤销其他组织管理员的身份；仅支持本人主动退出，或由平台管理员调整",
+            )
+        admin_count = c.execute(
+            "SELECT count(*) AS n FROM accounts WHERE org=%s AND enabled AND org_role='org_admin'",
+            (u["org"],),
+        ).fetchone()["n"]
+        if admin_count <= 1:
+            raise HTTPException(
+                409,
+                "你是当前组织唯一的组织管理员，请先提拔另一名成员后再退出管理员身份",
+            )
+        c.execute("UPDATE accounts SET org_role='member' WHERE id=%s", (account,))
+        return {"id": target["id"], "email": target["email"], "org_role": "member"}
+
+
+@api.post("/api/org/libraries/shared", status_code=201)
+def org_create_shared_library(body: CreateSharedLibrary, u=Depends(org_admin)):
+    raw_slug = body.slug.strip().lower()
+    remote = raw_slug if raw_slug.startswith("@") else f"@{raw_slug}"
+    if not valid_shared_remote(remote):
+        raise HTTPException(
+            422,
+            "知识库标识须以小写字母或数字开头，仅含小写字母、数字、连字符或下划线（2～61 字符）",
+        )
+    if remote == "@environment":
+        raise HTTPException(409, "开发环境（@environment）为系统内置知识库")
+    display_name = body.display_name.strip()
+    if not display_name:
+        raise HTTPException(422, "请填写知识库名称")
+    try:
+        with connect() as c:
+            lib_id = uuid4()
+            row = c.execute(
+                """INSERT INTO projects(id, org, remote, kind, display_name, default_access)
+                   VALUES(%s, %s, %s, 'shared', %s, %s)
+                   RETURNING id, remote, kind, display_name, default_access, byte_limit""",
+                (lib_id, u["org"], remote, display_name, body.default_access),
+            ).fetchone()
+            c.execute(
+                """INSERT INTO reviewers(project, account, role) VALUES(%s, %s, 'approve')
+                   ON CONFLICT(project, account) DO UPDATE SET role='approve'""",
+                (lib_id, u["id"]),
+            )
+        return row
+    except UniqueViolation:
+        raise HTTPException(409, f"知识库标识 {remote} 已存在")
+
+
+@api.post("/api/org/libraries/project", status_code=201)
+def org_create_project_library(body: CreateProjectLibrary, u=Depends(org_admin)):
+    try:
+        remote = normalize_remote(body.remote)
+    except ValueError as err:
+        raise HTTPException(422, str(err))
+    try:
+        with connect() as c:
+            lib_id = uuid4()
+            row = c.execute(
+                """INSERT INTO projects(id, org, remote, kind, display_name, default_access, byte_limit)
+                   VALUES(%s, %s, %s, 'project', '', 'read', %s)
+                   RETURNING id, remote, kind, display_name, default_access, byte_limit""",
+                (lib_id, u["org"], remote, body.byte_limit),
+            ).fetchone()
+        return row
+    except UniqueViolation:
+        raise HTTPException(409, f"代码仓 {remote} 对应的知识库已存在")
+
+
+@api.put("/api/org/libraries/{id}")
+def org_update_library(id: UUID, body: UpdateLibrary, u=Depends(org_admin)):
+    with connect() as c:
+        p = scoped(c, id, u["org"], True)
+        display_name = p["display_name"]
+        default_access = p["default_access"]
+        byte_limit = p["byte_limit"]
+
+        if body.display_name is not None:
+            if p["kind"] != "shared":
+                raise HTTPException(422, "绑定代码仓的知识库使用仓库路径作为名称")
+            cleaned = body.display_name.strip()
+            if not cleaned:
+                raise HTTPException(422, "知识库名称不能为空")
+            display_name = cleaned
+
+        if body.default_access is not None:
+            default_access = body.default_access
+
+        if body.clear_byte_limit or body.byte_limit is not None:
+            if p["kind"] != "project":
+                raise HTTPException(422, "未绑定代码仓的知识库不设精炼容量上限")
+            byte_limit = None if body.clear_byte_limit else body.byte_limit
+
+        row = c.execute(
+            """UPDATE projects
+                  SET display_name=%s, default_access=%s, byte_limit=%s
+                WHERE id=%s
+                RETURNING id, org, remote, kind, display_name, default_access, byte_limit""",
+            (display_name, default_access, byte_limit, id),
+        ).fetchone()
+
+        if body.default_access is not None and body.default_access != p["default_access"]:
+            # Drop now-redundant explicit overrides that match the new default_access
+            c.execute(
+                "DELETE FROM reviewers WHERE project=%s AND role=%s",
+                (id, default_access),
+            )
+            if default_access == "none":
+                # Revoke active write grants held by users who no longer have explicit read/approve
+                c.execute(
+                    """UPDATE knowledge_write_grants g
+                          SET revoked_at=now()
+                        WHERE g.project=%s AND g.revoked_at IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM reviewers r
+                               WHERE r.project=g.project AND r.account=g.account AND r.role IN ('read','approve')
+                          )""",
+                    (id,),
+                )
+        row["effective_limit"] = project_knowledge_limit(c, row)
+        row.pop("org", None)
+    return row
+
+
+@api.delete("/api/org/libraries/{id}")
+def org_delete_library(id: UUID, u=Depends(org_admin)):
+    with connect() as c:
+        p = scoped(c, id, u["org"], True)
+        if p["kind"] != "shared" or p["remote"] == "@environment":
+            raise HTTPException(
+                400,
+                "仅支持删除自建的通用知识库；系统内置库与绑定代码仓的知识库不可删除",
+            )
+        c.execute("DELETE FROM knowledge_write_grants WHERE project=%s", (id,))
+        c.execute("DELETE FROM knowledge_pins WHERE project=%s", (id,))
+        c.execute("DELETE FROM knowledge_archives WHERE project=%s", (id,))
+        c.execute("DELETE FROM reviewers WHERE project=%s", (id,))
+        c.execute(
+            "DELETE FROM run_events WHERE run IN (SELECT id FROM runs WHERE project=%s)",
+            (id,),
+        )
+        c.execute("DELETE FROM runs WHERE project=%s", (id,))
+        c.execute("DELETE FROM event_projects WHERE project=%s", (id,))
+        c.execute("DELETE FROM projects WHERE id=%s", (id,))
+    shutil.rmtree(git_dir(id), ignore_errors=True)
+    return {"deleted": True, "id": id, "remote": p["remote"]}
+
+
+@api.put("/api/org/libraries/{id}/access")
+def org_set_library_access(id: UUID, body: AccessChanges, u=Depends(org_admin)):
+    with connect() as c:
+        p = scoped(c, id, u["org"], True)
+        _apply_access_changes(c, u["org"], p, body.roles)
+    return {"saved": True}
+
+
+@api.delete("/api/org/libraries/{id}/write-grant")
+def org_revoke_write_grant(id: UUID, u=Depends(org_admin)):
+    with connect() as c:
+        scoped(c, id, u["org"], True)
+        c.execute(
+            "UPDATE knowledge_write_grants SET revoked_at=now() WHERE project=%s AND revoked_at IS NULL",
+            (id,),
+        )
+    return {"revoked": True}
 
 
 @api.post("/api/logout")

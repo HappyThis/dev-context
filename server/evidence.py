@@ -15,7 +15,7 @@ from .core import (
     file_at,
     file_revision_details,
     files_at,
-    knowledge_limit,
+    project_knowledge_limit,
     revision_in_history,
     valid_path,
 )
@@ -193,16 +193,17 @@ class Evidence:
         self.baseline = run["baseline"]
         with connect() as db:
             project = db.execute(
-                "SELECT org,remote FROM projects WHERE id=%s", (self.project,)
+                "SELECT org,remote,kind,byte_limit FROM projects WHERE id=%s", (self.project,)
             ).fetchone()
             self.company = (
                 db.execute(
-                    "SELECT id,head FROM projects WHERE org=%s AND remote='@environment'",
+                    "SELECT id,head,default_access FROM projects WHERE org=%s AND remote='@environment'",
                     (project["org"],),
                 ).fetchone()
                 if project
                 else None
             )
+            self.limit_bytes = project_knowledge_limit(db, project) if project else None
         if project is None:
             raise AccessRevoked("项目不存在")
         self.org = project["org"]
@@ -245,7 +246,7 @@ class Evidence:
                 "SELECT role FROM reviewers WHERE project=%s AND account=%s",
                 (self.company["id"], self.run["actor"]),
             ).fetchone()
-            role = grant["role"] if grant else "read"
+            role = grant["role"] if grant else self.company.get("default_access", "read")
             if role == "none" or (
                 (historical or revision not in (None, self.company["head"]))
                 and role == "read"
@@ -307,7 +308,7 @@ class Evidence:
 
         docs = self.documents
         used_bytes = active_knowledge_bytes(docs, is_global=False)
-        limit_bytes = knowledge_limit()
+        limit_bytes = self.limit_bytes or 65536
         target_outline = [
             {
                 "path": item["path"],

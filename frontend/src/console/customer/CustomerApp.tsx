@@ -13,6 +13,7 @@ import {
   LogOut,
   Play,
   Search,
+  Shield,
   Sparkles,
   User,
   XCircle,
@@ -29,6 +30,7 @@ import { apiFetch } from "@/lib/api";
 import {
   ACCESS_LABELS,
   formatCountdown,
+  isNonRepoLibrary,
   projectName,
   splitProjectName,
 } from "@/lib/format";
@@ -42,19 +44,22 @@ import type {
 import { useHashParts } from "../useHashParts";
 import { AnalysisProgressBar, type AnalysisProgressState } from "./AnalysisProgressBar";
 import { ApprovalView } from "./ApprovalView";
+import { OrgAdminView } from "./OrgAdminView";
 import { WriteGrantModal } from "./WriteGrantModal";
 
 interface CustomerAppProps {
   account: SessionAccount;
   onLogout: () => Promise<void>;
+  onRefreshAccount?: () => Promise<void>;
 }
 
 const INSTALL_PROMPT =
   "请从 https://github.com/HappyThis/dev-context 获取 DevContext，核对官方 Release；如未发布适合本机的安装包，请按 README 从源码构建 Gateway。用 scripts/install_plugin.py 安装 Codex 插件，启动 Gateway，让我在浏览器核对设备码并授权，然后验证 MCP 与 Hooks。";
 
-export function CustomerApp({ account, onLogout }: CustomerAppProps) {
+export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerAppProps) {
   const parts = useHashParts();
   const { notify } = useToast();
+  const isOrgAdmin = account.org_role === "org_admin";
 
   useEffect(() => {
     const onboardingKey = `dc.live.onboarded.${account.id}`;
@@ -117,10 +122,10 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
     () => projects.find((item) => item.id === projectId) ?? null,
     [projects, projectId],
   );
-  const isEnvProject = activeProject?.remote === "@environment";
+  const isNonRepoProject = isNonRepoLibrary(activeProject);
   const canApprove = Boolean(activeProject?.can_approve);
-  const canAnalyzeProject = canApprove && !isEnvProject;
-  const showReportTab = isReportTab && !isEnvProject;
+  const canAnalyzeProject = canApprove && !isNonRepoProject;
+  const showReportTab = isReportTab && !isNonRepoProject;
   const activeGrant: WriteGrant | null = knowledge.active_grant ?? activeProject?.active_grant ?? null;
 
   // Live countdown ticker whenever a temporary write grant is active.
@@ -375,7 +380,10 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
     return projects.filter((item) => {
       if (onlyPending && !(item.can_approve && item.pending > 0)) return false;
       if (!q) return true;
-      return projectName(item.remote).toLowerCase().includes(q) || item.remote.toLowerCase().includes(q);
+      return (
+        projectName(item.remote, item.display_name).toLowerCase().includes(q) ||
+        item.remote.toLowerCase().includes(q)
+      );
     });
   }, [projects, projectFilter, onlyPending]);
 
@@ -387,25 +395,28 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
-      { id: "nav-projects", label: "前往 项目知识库", group: "导航", onSelect: () => (location.hash = "#projects") },
+      { id: "nav-projects", label: "前往 知识库", group: "导航", onSelect: () => (location.hash = "#projects") },
+      ...(isOrgAdmin
+        ? [{ id: "nav-org", label: "前往 组织管理", group: "导航", onSelect: () => (location.hash = "#org") }]
+        : []),
       { id: "nav-setup", label: "前往 接入指南", group: "导航", onSelect: () => (location.hash = "#setup") },
       { id: "nav-account", label: "前往 我的账号", group: "导航", onSelect: () => (location.hash = "#account") },
     ];
     for (const p of projects) {
-      const { title, group } = splitProjectName(p.remote);
+      const { title, group } = splitProjectName(p.remote, p.display_name);
       items.push({
         id: `proj-${p.id}`,
         label: title,
         subtitle: group || undefined,
         group: "知识库",
-        keywords: p.remote,
+        keywords: `${p.remote} ${p.display_name || ""}`,
         onSelect: () => {
-          location.hash = `#project/${p.id}/${p.pending ? "report" : "knowledge"}`;
+          location.hash = `#project/${p.id}/${!isNonRepoLibrary(p) && p.pending ? "report" : "knowledge"}`;
         },
       });
     }
     return items;
-  }, [projects]);
+  }, [projects, isOrgAdmin]);
 
   const navItems = [
     {
@@ -416,6 +427,16 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
       badge: totalPending || undefined,
       ariaLabel: totalPending ? `知识库，${totalPending} 条待审批` : "知识库",
     },
+    ...(isOrgAdmin
+      ? [
+          {
+            key: "org",
+            label: "组织管理",
+            href: "#org",
+            icon: <Shield className="h-4 w-4" aria-hidden="true" />,
+          },
+        ]
+      : []),
     {
       key: "setup",
       label: "接入指南",
@@ -425,19 +446,21 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   ];
 
   const pageTitle =
-    area === "setup"
-      ? "接入指南"
-      : area === "device"
-        ? "授权本机 Gateway"
-        : area === "account"
-          ? "我的账号"
-          : area === "project"
-            ? activeProject
-              ? projectName(activeProject.remote)
-              : projectsLoaded
-                ? "项目访问受限"
-                : "加载中…"
-            : "项目知识库";
+    area === "org"
+      ? "组织管理"
+      : area === "setup"
+        ? "接入指南"
+        : area === "device"
+          ? "授权本机 Gateway"
+          : area === "account"
+            ? "我的账号"
+            : area === "project"
+              ? activeProject
+                ? projectName(activeProject.remote, activeProject.display_name)
+                : projectsLoaded
+                  ? "知识库访问受限"
+                  : "加载中…"
+              : "知识库";
 
   const activeNavKey = area === "project" || area === "device" ? "projects" : area;
   const pendingEvents = knowledge.pending_events ?? activeProject?.pending_events ?? 0;
@@ -563,7 +586,9 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
               </span>
               <div>
                 <div className="font-mono text-[14.5px] font-semibold text-[var(--dc-ink)]">{account.email}</div>
-                <div className="mt-0.5 text-[12.5px] text-[var(--dc-muted)]">客户工作台成员</div>
+                <div className="mt-0.5 text-[12.5px] text-[var(--dc-muted)]">
+                  {isOrgAdmin ? "组织管理员" : "客户工作台成员"}
+                </div>
               </div>
             </div>
             <div className="mt-5 flex flex-wrap gap-2.5 border-t border-[var(--dc-line-subtle)] pt-4">
@@ -578,7 +603,35 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
         </section>
       )}
 
-      {/* 项目列表 */}
+      {/* 组织管理（仅组织管理员可见） */}
+      {area === "org" && (
+        isOrgAdmin ? (
+          <OrgAdminView
+            onNotify={notify}
+            onLibrariesChanged={async () => {
+              await loadProjects();
+            }}
+            onSelfResigned={async () => {
+              if (onRefreshAccount) {
+                await onRefreshAccount();
+              }
+              location.hash = "#projects";
+            }}
+          />
+        ) : (
+          <section
+            role="status"
+            className="rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-6 text-center"
+          >
+            <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">需要组织管理员权限</h2>
+            <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
+              当前账号为普通成员，无权访问组织管理页面。
+            </p>
+          </section>
+        )
+      )}
+
+      {/* 知识库列表 */}
       {area === "projects" && (
         <div className="dc-animate-in space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -620,25 +673,25 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
           ) : filteredProjects.length ? (
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {filteredProjects.map((item) => {
-                const { title, group } = splitProjectName(item.remote);
-                const isEnv = item.remote === "@environment";
+                const { title, group } = splitProjectName(item.remote, item.display_name);
+                const isNonRepo = isNonRepoLibrary(item);
                 return (
                   <a
                     key={item.id}
-                    href={`#project/${item.id}/${!isEnv && item.pending ? "report" : "knowledge"}`}
-                    aria-label={`${projectName(item.remote)}${item.pending ? `，${item.pending} 条待审批` : ""}`}
+                    href={`#project/${item.id}/${!isNonRepo && item.pending ? "report" : "knowledge"}`}
+                    aria-label={`${projectName(item.remote, item.display_name)}${item.pending ? `，${item.pending} 条待审批` : ""}`}
                     className="group flex flex-col justify-between gap-3 rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-4 no-underline transition-all hover:border-[var(--dc-accent-line)] hover:shadow-[0_4px_16px_-8px_rgba(79,70,229,0.2)]"
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex min-w-0 items-center gap-3">
                         <span
                           className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] border transition-colors ${
-                            isEnv
+                            isNonRepo
                               ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]"
                               : "border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] text-[var(--dc-muted)] group-hover:border-[var(--dc-accent-line)] group-hover:bg-[var(--dc-accent-wash)] group-hover:text-[var(--dc-accent)]"
                           }`}
                         >
-                          {isEnv ? <Globe className="h-4.5 w-4.5" /> : <BookOpen className="h-4.5 w-4.5" />}
+                          {isNonRepo ? <Globe className="h-4.5 w-4.5" /> : <BookOpen className="h-4.5 w-4.5" />}
                         </span>
                         <div className="min-w-0">
                           <div className="truncate text-[14.5px] font-semibold text-[var(--dc-ink)] group-hover:text-[var(--dc-accent)]">
@@ -654,15 +707,18 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--dc-line-subtle)] pt-3">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {isEnv && <Badge tone="neutral">全组织共享</Badge>}
-                        {!isEnv && item.pending > 0 && <Badge tone="accent" dot>{item.pending} 条待审批</Badge>}
-                        {!isEnv && item.in_progress_run?.status === "applying" && (
+                        {isNonRepo && <Badge tone="neutral">人工维护</Badge>}
+                        {isNonRepo && item.default_access === "none" && (
+                          <Badge tone="neutral">指定可见</Badge>
+                        )}
+                        {!isNonRepo && item.pending > 0 && <Badge tone="accent" dot>{item.pending} 条待审批</Badge>}
+                        {!isNonRepo && item.in_progress_run?.status === "applying" && (
                           <Badge tone="warning" dot>入库中</Badge>
                         )}
-                        {!isEnv && item.in_progress_run?.status === "apply_failed" && (
+                        {!isNonRepo && item.in_progress_run?.status === "apply_failed" && (
                           <Badge tone="danger" dot>入库失败</Badge>
                         )}
-                        {!isEnv && item.can_approve && item.pending_events > 0 && (
+                        {!isNonRepo && item.can_approve && item.pending_events > 0 && (
                           <Badge tone="neutral">
                             {item.pending_sessions} 场会话 · {item.pending_events} 条待分析
                           </Badge>
@@ -676,8 +732,8 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                       </div>
 
                       <div className="flex items-center gap-2 text-[11.5px] tabular-nums text-[var(--dc-muted)]">
-                        <span>{item.active_count ?? 0} 篇{isEnv ? "文档" : "常用"}</span>
-                        {!isEnv && (item.archive_count ?? 0) > 0 && (
+                        <span>{item.active_count ?? 0} 篇{isNonRepo ? "文档" : "常用"}</span>
+                        {!isNonRepo && (item.archive_count ?? 0) > 0 && (
                           <span className="text-[var(--dc-faint)]">· {item.archive_count} 归档</span>
                         )}
                       </div>
@@ -703,9 +759,9 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                 role="status"
                 className="rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-6 text-center"
               >
-                <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">暂无项目访问权限</h2>
+                <h2 className="text-[15px] font-semibold text-[var(--dc-ink)]">暂无知识库访问权限</h2>
                 <p className="mt-1 text-[13px] text-[var(--dc-muted)]">
-                  此项目不存在或当前账号没有访问权限。请联系平台管理员。
+                  此知识库不存在或当前账号没有访问权限，请联系组织管理员或平台管理员。
                 </p>
               </section>
             ) : (
@@ -725,7 +781,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                         : "font-medium text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
                     }`}
                   >
-                    项目知识
+                    知识内容
                   </a>
                   {canAnalyzeProject && (
                     <a
@@ -833,7 +889,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                   activeDocs={knowledge.active_docs}
                   archiveDocs={knowledge.archive_docs}
                   pinnedPaths={knowledge.pinned_paths}
-                  isGlobal={isEnvProject}
+                  isGlobal={isNonRepoProject}
                   canApprove={canApprove}
                   writeLockedReason={
                     activeGrant
@@ -901,7 +957,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                 <WriteGrantModal
                   open={grantModalOpen}
                   projectId={activeProject.id}
-                  projectTitle={projectName(activeProject.remote)}
+                  projectTitle={projectName(activeProject.remote, activeProject.display_name)}
                   currentAccountId={account.id}
                   onClose={() => setGrantModalOpen(false)}
                   onGranted={async () => {

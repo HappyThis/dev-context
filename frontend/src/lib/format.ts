@@ -1,11 +1,28 @@
 import type { AccessRole, KnowledgeCategory, RunStatus, SuggestionAction } from "./types";
 
-export function projectName(remote: string): string {
+export function isNonRepoLibrary(item: { remote: string; kind?: string } | null | undefined): boolean {
+  if (!item) return false;
+  return item.kind === "shared" || item.remote.startsWith("@");
+}
+
+export function projectName(remote: string, displayName?: string | null): string {
+  const cleaned = (displayName || "").trim();
+  if (cleaned) return cleaned;
   return remote === "@environment" ? "开发环境" : remote;
 }
 
-export function splitProjectName(remote: string): { title: string; group: string } {
-  const display = projectName(remote);
+export function splitProjectName(
+  remote: string,
+  displayName?: string | null,
+): { title: string; group: string } {
+  const cleaned = (displayName || "").trim();
+  if (remote.startsWith("@")) {
+    return {
+      title: cleaned || (remote === "@environment" ? "开发环境" : remote),
+      group: remote,
+    };
+  }
+  const display = projectName(remote, displayName);
   const parts = display.split("/");
   const title = parts.pop() || display;
   return { title, group: parts.join("/") };

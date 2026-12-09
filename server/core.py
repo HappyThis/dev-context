@@ -25,7 +25,11 @@ KNOWLEDGE_CATEGORY_LABELS = {
 ARCHIVE_PREFIX = "archive/"
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,80}$")
 SLUG_MD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,80}\.md$")
+SHARED_REMOTE_RE = re.compile(r"^@[a-z0-9][a-z0-9_-]{1,60}$")
 MAX_DESCRIPTION_CHARS = 500
+MIN_KNOWLEDGE_BYTES = 32 * 1024
+MAX_KNOWLEDGE_BYTES = 256 * 1024
+DEFAULT_KNOWLEDGE_BYTES = 64 * 1024
 ACTIVE_RUN_STATUSES = ("queued", "running", "ready", "applying", "apply_failed")
 
 SECRET_PATTERNS = (
@@ -48,7 +52,23 @@ def connect():
 
 
 def knowledge_limit():
-    return int(os.getenv("DEVCONTEXT_KNOWLEDGE_BYTES", "65536"))
+    return int(os.getenv("DEVCONTEXT_KNOWLEDGE_BYTES", str(DEFAULT_KNOWLEDGE_BYTES)))
+
+
+def project_knowledge_limit(db, project: dict) -> int | None:
+    if is_global_remote(project.get("remote", "")) or project.get("kind") == "shared":
+        return None
+    env_override = os.getenv("DEVCONTEXT_KNOWLEDGE_BYTES")
+    if env_override:
+        return int(env_override)
+    if project.get("byte_limit") is not None:
+        return int(project["byte_limit"])
+    row = db.execute(
+        "SELECT default_knowledge_bytes FROM orgs WHERE id=%s", (project["org"],)
+    ).fetchone()
+    if row and row["default_knowledge_bytes"] is not None:
+        return int(row["default_knowledge_bytes"])
+    return DEFAULT_KNOWLEDGE_BYTES
 
 
 def knowledge_bytes(docs):
@@ -56,7 +76,11 @@ def knowledge_bytes(docs):
 
 
 def is_global_remote(remote: str) -> bool:
-    return remote == "@environment"
+    return isinstance(remote, str) and remote.startswith("@")
+
+
+def valid_shared_remote(remote: str) -> bool:
+    return isinstance(remote, str) and bool(SHARED_REMOTE_RE.fullmatch(remote))
 
 
 def is_archive_path(path: str) -> bool:

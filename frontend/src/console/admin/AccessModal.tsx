@@ -7,17 +7,18 @@ import { ACCESS_DESCRIPTIONS, ACCESS_LABELS, projectName } from "@/lib/format";
 import type { AccessRole, AdminLibrary, OrgAccount } from "@/lib/types";
 
 interface AccessModalProps {
-  orgId: string;
+  orgId?: string;
   library: AdminLibrary | null;
   users: OrgAccount[];
   onClose: () => void;
   onSaved: () => Promise<void>;
+  onSaveRoles?: (libraryId: string, roles: Record<string, AccessRole>) => Promise<void>;
 }
 
 const ROLE_ORDER: AccessRole[] = ["none", "read", "approve"];
 const PAGE_SIZE = 8;
 
-export function AccessModal({ orgId, library, users, onClose, onSaved }: AccessModalProps) {
+export function AccessModal({ orgId, library, users, onClose, onSaved, onSaveRoles }: AccessModalProps) {
   const [step, setStep] = useState<"pick" | "role">("pick");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
@@ -33,7 +34,8 @@ export function AccessModal({ orgId, library, users, onClose, onSaved }: AccessM
 
   if (!library) return null;
 
-  const roleOf = (id: string): AccessRole => library.roles[id] || "read";
+  const defaultRole: AccessRole = library.default_access || "read";
+  const roleOf = (id: string): AccessRole => library.roles[id] || defaultRole;
   const start = page * PAGE_SIZE;
   const pageItems = matches.slice(start, start + PAGE_SIZE);
   const pageEnabledIds = pageItems.filter((u) => u.enabled).map((u) => u.id);
@@ -78,7 +80,11 @@ export function AccessModal({ orgId, library, users, onClose, onSaved }: AccessM
     setSaving(true);
     setError("");
     try {
-      await apiFetch(`/orgs/${orgId}/projects/${library.id}/access`, "PUT", { roles }, "admin");
+      if (onSaveRoles) {
+        await onSaveRoles(library.id, roles);
+      } else {
+        await apiFetch(`/orgs/${orgId}/projects/${library.id}/access`, "PUT", { roles }, "admin");
+      }
       await onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存权限失败");
@@ -90,7 +96,9 @@ export function AccessModal({ orgId, library, users, onClose, onSaved }: AccessM
     <Modal
       open={Boolean(library)}
       title={step === "pick" ? "选择成员" : "设置成员权限"}
-      subtitle={projectName(library.remote)}
+      subtitle={`${projectName(library.remote, library.display_name)} · 默认策略：${
+        defaultRole === "none" ? "仅指定成员可见" : "全组织默认可读"
+      }`}
       icon={
         <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]">
           <BookOpen className="h-4 w-4" aria-hidden="true" />

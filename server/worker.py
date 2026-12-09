@@ -12,7 +12,7 @@ from .core import (
     connect,
     detect_secret,
     files_at,
-    knowledge_limit,
+    project_knowledge_limit,
     publish,
 )
 from .evidence import AccessRevoked, Evidence
@@ -200,6 +200,7 @@ def _run_stage2(run, applier=None):
                 "SELECT path FROM knowledge_pins WHERE project=%s", (project["id"],)
             ).fetchall()
             pinned_paths = {row["path"] for row in pinned_rows}
+            limit_bytes = project_knowledge_limit(db, project)
 
         suggestions = run["suggestions"] or []
         decisions = run["decisions"] or []
@@ -234,7 +235,7 @@ def _run_stage2(run, applier=None):
                 approved_items=approved_items,
                 current_docs=current_docs,
                 pinned_paths=pinned_paths,
-                limit_bytes=knowledge_limit(),
+                limit_bytes=limit_bytes,
                 executor=applier,
             )
         )

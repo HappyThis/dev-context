@@ -1,7 +1,7 @@
-CREATE TABLE IF NOT EXISTS orgs(id uuid PRIMARY KEY, name text UNIQUE NOT NULL);
-CREATE TABLE IF NOT EXISTS accounts(id uuid PRIMARY KEY, org uuid REFERENCES orgs, email text UNIQUE NOT NULL, password text NOT NULL, enabled boolean DEFAULT true NOT NULL);
+CREATE TABLE IF NOT EXISTS orgs(id uuid PRIMARY KEY, name text UNIQUE NOT NULL, default_knowledge_bytes integer NOT NULL DEFAULT 65536 CHECK (default_knowledge_bytes BETWEEN 32768 AND 262144));
+CREATE TABLE IF NOT EXISTS accounts(id uuid PRIMARY KEY, org uuid REFERENCES orgs, email text UNIQUE NOT NULL, password text NOT NULL, enabled boolean DEFAULT true NOT NULL, org_role text NOT NULL DEFAULT 'member' CHECK (org_role IN ('member','org_admin')));
 CREATE TABLE IF NOT EXISTS sessions(token text PRIMARY KEY, account uuid NOT NULL REFERENCES accounts, expires timestamptz NOT NULL, kind text NOT NULL DEFAULT 'web' CHECK (kind IN ('web','device')));
-CREATE TABLE IF NOT EXISTS projects(id uuid PRIMARY KEY, org uuid NOT NULL REFERENCES orgs, remote text NOT NULL, head text NOT NULL DEFAULT '', cursor bigint NOT NULL DEFAULT 0, generation integer NOT NULL DEFAULT 0, current_run uuid, UNIQUE(org,remote));
+CREATE TABLE IF NOT EXISTS projects(id uuid PRIMARY KEY, org uuid NOT NULL REFERENCES orgs, remote text NOT NULL, kind text NOT NULL DEFAULT 'project' CHECK (kind IN ('project','shared')), display_name text NOT NULL DEFAULT '', default_access text NOT NULL DEFAULT 'read' CHECK (default_access IN ('none','read')), byte_limit integer CHECK (byte_limit IS NULL OR byte_limit BETWEEN 32768 AND 262144), head text NOT NULL DEFAULT '', cursor bigint NOT NULL DEFAULT 0, generation integer NOT NULL DEFAULT 0, current_run uuid, UNIQUE(org,remote));
 CREATE TABLE IF NOT EXISTS events(seq bigserial PRIMARY KEY, org uuid NOT NULL REFERENCES orgs, session_id text NOT NULL, event_id text NOT NULL, kind text NOT NULL, body jsonb NOT NULL, roots jsonb NOT NULL, occurred_at timestamptz, received timestamptz DEFAULT now() NOT NULL, UNIQUE(org,session_id,event_id));
 CREATE TABLE IF NOT EXISTS event_projects(seq bigint REFERENCES events, project uuid REFERENCES projects, PRIMARY KEY(seq,project));
 CREATE INDEX IF NOT EXISTS event_projects_lookup ON event_projects(project,seq);
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS runs(
 );
 CREATE TABLE IF NOT EXISTS run_events(seq bigserial PRIMARY KEY, run uuid NOT NULL REFERENCES runs, body jsonb NOT NULL, created timestamptz DEFAULT now() NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_project ON runs(project,created DESC);
-CREATE TABLE IF NOT EXISTS reviewers(project uuid REFERENCES projects, account uuid REFERENCES accounts, role text NOT NULL DEFAULT 'approve' CHECK (role IN ('none','approve')), PRIMARY KEY(project,account));
+CREATE TABLE IF NOT EXISTS reviewers(project uuid REFERENCES projects ON DELETE CASCADE, account uuid REFERENCES accounts ON DELETE CASCADE, role text NOT NULL DEFAULT 'approve' CHECK (role IN ('none','read','approve')), PRIMARY KEY(project,account));
 CREATE TABLE IF NOT EXISTS knowledge_write_grants(
     id uuid PRIMARY KEY,
     project uuid NOT NULL REFERENCES projects,

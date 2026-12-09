@@ -27,7 +27,7 @@ import { Modal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { apiFetch } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
-import { projectName, splitProjectName } from "@/lib/format";
+import { isNonRepoLibrary, projectName, splitProjectName } from "@/lib/format";
 import type {
   AccountSearchResult,
   AdminLibrary,
@@ -79,6 +79,7 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
   const [newUserOpen, setNewUserOpen] = useState(false);
   const [newUserEmail, setNewUserEmail] = useState("");
   const [newUserPass, setNewUserPass] = useState("");
+  const [newUserIsAdmin, setNewUserIsAdmin] = useState(false);
   const [newUserBusy, setNewUserBusy] = useState(false);
   const [newUserError, setNewUserError] = useState("");
 
@@ -88,6 +89,7 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
   const [editingLibrary, setEditingLibrary] = useState<AdminLibrary | null>(null);
   const [confirmDisableUser, setConfirmDisableUser] = useState<OrgAccount | null>(null);
   const [statusBusyId, setStatusBusyId] = useState<string | null>(null);
+  const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
   const orgLoadSeqRef = useRef(0);
 
   const storageKey = `dc.live.org.${account.id}`;
@@ -270,11 +272,16 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
       const created = await apiFetch<{ email: string; initial_password: string }>(
         `/orgs/${activeOrgId}/accounts`,
         "POST",
-        { email: newUserEmail.trim(), password: newUserPass || null },
+        {
+          email: newUserEmail.trim(),
+          password: newUserPass || null,
+          org_role: newUserIsAdmin ? "org_admin" : "member",
+        },
         "admin",
       );
       setNewUserEmail("");
       setNewUserPass("");
+      setNewUserIsAdmin(false);
       setNewUserOpen(false);
       setSecretPassword(created.initial_password);
       setSecretCopied(false);
@@ -298,6 +305,31 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
       notify(err instanceof Error ? err.message : "更新状态失败", "error");
     } finally {
       setStatusBusyId(null);
+    }
+  }
+
+  async function toggleOrgAdmin(user: OrgAccount) {
+    if (!activeOrgId) return;
+    const nextRole = user.org_role === "org_admin" ? "member" : "org_admin";
+    setRoleBusyId(user.id);
+    try {
+      await apiFetch(
+        `/orgs/${activeOrgId}/accounts/${user.id}/org-role`,
+        "PUT",
+        { org_role: nextRole },
+        "admin",
+      );
+      await loadOrgDetails(activeOrgId);
+      notify(
+        nextRole === "org_admin"
+          ? `已将 ${user.email} 设为组织管理员`
+          : `已撤销 ${user.email} 的组织管理员权限`,
+        "success",
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "调整组织角色失败", "error");
+    } finally {
+      setRoleBusyId(null);
     }
   }
 
@@ -419,7 +451,7 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                 <h1 id="title" className="truncate text-[16px] font-semibold tracking-[-0.02em] text-[var(--dc-ink)]">
                   {isLibraryView
                     ? libraryDoc?.remote
-                      ? projectName(libraryDoc.remote)
+                      ? projectName(libraryDoc.remote, libraryDoc.display_name)
                       : "知识库内容"
                     : selectedOrg?.name || "组织与账号"}
                 </h1>
@@ -628,6 +660,7 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                         onClick={() => {
                           setNewUserEmail("");
                           setNewUserPass("");
+                          setNewUserIsAdmin(false);
                           setNewUserError("");
                           setNewUserOpen(true);
                         }}
@@ -648,54 +681,76 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                         <table className="w-full border-collapse text-left text-[13px] md:table-fixed">
                           <thead className="hidden md:table-header-group">
                             <tr className="sticky top-0 z-10 border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] text-[11.5px] text-[var(--dc-muted)]">
-                              <th className="w-[44%] px-5 py-2.5 font-medium">登录邮箱</th>
-                              <th className="px-5 py-2.5 font-medium">状态</th>
-                              <th className="w-[120px] px-5 py-2.5 text-right font-medium">操作</th>
+                              <th className="w-[42%] px-5 py-2.5 font-medium">登录邮箱</th>
+                              <th className="px-5 py-2.5 font-medium">角色与状态</th>
+                              <th className="w-[220px] px-5 py-2.5 text-right font-medium">操作</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[var(--dc-line-subtle)]">
-                            {users.map((user) => (
-                              <tr
-                                key={user.id}
-                                id={`account-${user.id}`}
-                                tabIndex={-1}
-                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 transition-colors hover:bg-[var(--dc-surface-subtle)] focus:bg-[var(--dc-accent-wash)]/55 focus:outline-none md:table-row md:px-0 md:py-0"
-                              >
-                                <td className="min-w-0 flex-1 break-all font-mono text-[12.5px] font-medium text-[var(--dc-ink)] md:px-5 md:py-3 md:font-normal">
-                                  {user.email}
-                                </td>
-                                <td className="md:px-5 md:py-3">
-                                  <Badge tone={user.enabled ? "success" : "neutral"} dot>
-                                    {user.enabled ? "已启用" : "已停用"}
-                                  </Badge>
-                                </td>
-                                <td className="md:px-5 md:py-3 md:text-right">
-                                  <Button
-                                    size="sm"
-                                    variant="ghost"
-                                    loading={statusBusyId === user.id}
-                                    icon={
-                                      user.enabled ? (
-                                        <UserX className="h-3.5 w-3.5" aria-hidden="true" />
-                                      ) : (
-                                        <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                                      )
-                                    }
-                                    className={
-                                      user.enabled
-                                        ? "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-danger-wash)] hover:text-[var(--dc-danger)]"
-                                        : "text-[var(--dc-accent)] hover:bg-[var(--dc-accent-wash)] hover:text-[var(--dc-accent)]"
-                                    }
-                                    onClick={() => {
-                                      if (user.enabled) setConfirmDisableUser(user);
-                                      else void toggleUserStatus(user, true);
-                                    }}
-                                  >
-                                    {user.enabled ? "停用" : "启用"}
-                                  </Button>
-                                </td>
-                              </tr>
-                            ))}
+                            {users.map((user) => {
+                              const isOrgAdmin = user.org_role === "org_admin";
+                              return (
+                                <tr
+                                  key={user.id}
+                                  id={`account-${user.id}`}
+                                  tabIndex={-1}
+                                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 transition-colors hover:bg-[var(--dc-surface-subtle)] focus:bg-[var(--dc-accent-wash)]/55 focus:outline-none md:table-row md:px-0 md:py-0"
+                                >
+                                  <td className="min-w-0 flex-1 break-all font-mono text-[12.5px] font-medium text-[var(--dc-ink)] md:px-5 md:py-3 md:font-normal">
+                                    {user.email}
+                                  </td>
+                                  <td className="md:px-5 md:py-3">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {isOrgAdmin && <Badge tone="accent">组织管理员</Badge>}
+                                      <Badge tone={user.enabled ? "success" : "neutral"} dot>
+                                        {user.enabled ? "已启用" : "已停用"}
+                                      </Badge>
+                                    </div>
+                                  </td>
+                                  <td className="md:px-5 md:py-3 md:text-right">
+                                    <div className="inline-flex items-center gap-1">
+                                      <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        loading={roleBusyId === user.id}
+                                        icon={<Shield className="h-3.5 w-3.5" aria-hidden="true" />}
+                                        className={
+                                          isOrgAdmin
+                                            ? "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
+                                            : "text-[var(--dc-accent)] hover:bg-[var(--dc-accent-wash)]"
+                                        }
+                                        onClick={() => void toggleOrgAdmin(user)}
+                                      >
+                                        {isOrgAdmin ? "撤销管理员" : "设为管理员"}
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        loading={statusBusyId === user.id}
+                                        icon={
+                                          user.enabled ? (
+                                            <UserX className="h-3.5 w-3.5" aria-hidden="true" />
+                                          ) : (
+                                            <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                                          )
+                                        }
+                                        className={
+                                          user.enabled
+                                            ? "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-danger-wash)] hover:text-[var(--dc-danger)]"
+                                            : "text-[var(--dc-accent)] hover:bg-[var(--dc-accent-wash)] hover:text-[var(--dc-accent)]"
+                                        }
+                                        onClick={() => {
+                                          if (user.enabled) setConfirmDisableUser(user);
+                                          else void toggleUserStatus(user, true);
+                                        }}
+                                      >
+                                        {user.enabled ? "停用" : "启用"}
+                                      </Button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -737,8 +792,8 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                             </thead>
                             <tbody className="divide-y divide-[var(--dc-line-subtle)]">
                               {libraries.map((lib) => {
-                                const { title, group } = splitProjectName(lib.remote);
-                                const isEnv = lib.remote === "@environment";
+                                const { title, group } = splitProjectName(lib.remote, lib.display_name);
+                                const isNonRepo = isNonRepoLibrary(lib);
                                 const reviewerSet = new Set(lib.reviewers);
                                 const approvers = users.filter((u) => reviewerSet.has(u.id));
                                 const blockedCount = Object.values(lib.roles).filter((r) => r === "none").length;
@@ -751,17 +806,17 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                                     <td className="md:px-5 md:py-3.5">
                                       <a
                                         href={`#library/${activeOrgId}/${lib.id}`}
-                                        aria-label={`查看内容 · ${projectName(lib.remote)}`}
+                                        aria-label={`查看内容 · ${projectName(lib.remote, lib.display_name)}`}
                                         className="group inline-flex max-w-full items-center gap-3 no-underline"
                                       >
                                         <span
                                           className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border transition-colors ${
-                                            isEnv
+                                            isNonRepo
                                               ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]"
                                               : "border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] text-[var(--dc-muted)] group-hover:border-[var(--dc-accent-line)] group-hover:bg-[var(--dc-accent-wash)] group-hover:text-[var(--dc-accent)]"
                                           }`}
                                         >
-                                          {isEnv ? <Globe className="h-4 w-4" aria-hidden="true" /> : <BookOpen className="h-4 w-4" aria-hidden="true" />}
+                                          {isNonRepo ? <Globe className="h-4 w-4" aria-hidden="true" /> : <BookOpen className="h-4 w-4" aria-hidden="true" />}
                                         </span>
                                         <span className="min-w-0">
                                           <strong className="block truncate text-[13.5px] font-semibold text-[var(--dc-ink)] group-hover:text-[var(--dc-accent)]">
@@ -801,10 +856,11 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                                         ) : (
                                           <span className="text-[12.5px] text-[var(--dc-faint)]">未指派审批人</span>
                                         )}
+                                        {lib.default_access === "none" && <Badge tone="neutral">仅指定可见</Badge>}
                                         {blockedCount > 0 && <Badge tone="neutral">禁用 {blockedCount}</Badge>}
                                         <span className="ml-auto rounded-[6px] bg-[var(--dc-wash)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
-                                          {lib.active_count ?? 0} 篇{isEnv ? "共享" : "常用"}
-                                          {!isEnv && (lib.archive_count ?? 0) > 0 ? ` · ${lib.archive_count} 归档` : ""}
+                                          {lib.active_count ?? 0} 篇{isNonRepo ? "文档" : "常用"}
+                                          {!isNonRepo && (lib.archive_count ?? 0) > 0 ? ` · ${lib.archive_count} 归档` : ""}
                                         </span>
                                       </div>
                                     </td>
@@ -815,7 +871,7 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                                         variant="ghost"
                                         icon={<Shield className="h-3.5 w-3.5" aria-hidden="true" />}
                                         className="text-[var(--dc-ink-secondary)] hover:text-[var(--dc-accent)]"
-                                        aria-label={`管理权限 · ${projectName(lib.remote)}`}
+                                        aria-label={`管理权限 · ${projectName(lib.remote, lib.display_name)}`}
                                         onClick={() => setEditingLibrary(lib)}
                                       >
                                         管理权限
@@ -924,6 +980,15 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
               onChange={(e) => setNewUserPass(e.target.value)}
               className="mt-1.5 h-10 w-full rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-3 text-[13.5px] font-normal text-[var(--dc-ink)] focus:border-[var(--dc-accent)] focus:bg-[var(--dc-surface)]"
             />
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-3 py-2.5 text-[13px] text-[var(--dc-ink)]">
+            <input
+              type="checkbox"
+              checked={newUserIsAdmin}
+              onChange={(e) => setNewUserIsAdmin(e.target.checked)}
+              className="h-4 w-4 accent-[var(--dc-accent)]"
+            />
+            <span>同时设为组织管理员（可自主管理本组织成员与知识库）</span>
           </label>
           {newUserError && (
             <p role="alert" className="text-[13px] text-[var(--dc-danger)]">

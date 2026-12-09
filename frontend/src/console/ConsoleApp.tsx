@@ -33,6 +33,15 @@ function ConsoleShell() {
     };
   }, [scope]);
 
+  const refreshAccount = useCallback(async () => {
+    try {
+      const me = await apiFetch<SessionAccount>("/me", "GET", undefined, scope);
+      setAccount(me);
+    } catch {
+      setAccount(null);
+    }
+  }, [scope]);
+
   const handleLogout = useCallback(async () => {
     try {
       await apiFetch("/logout", "POST", undefined, scope);
@@ -60,7 +69,7 @@ function ConsoleShell() {
   return scope === "admin" ? (
     <AdminApp account={account} onLogout={handleLogout} />
   ) : (
-    <CustomerApp account={account} onLogout={handleLogout} />
+    <CustomerApp account={account} onLogout={handleLogout} onRefreshAccount={refreshAccount} />
   );
 }
 

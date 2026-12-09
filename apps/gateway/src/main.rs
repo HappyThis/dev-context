@@ -776,40 +776,50 @@ async fn initial_context(app: &App, body: &Value) -> Result<Value> {
     };
     let session = body["session_id"].as_str().ok_or("session id missing")?;
     let roots = event_roots(session, body).await?;
-    let mut repos: std::collections::BTreeSet<_> = roots.iter().filter_map(|p| remote(p)).collect();
-    if repos.is_empty() {
+    let repos: Vec<String> = roots
+        .iter()
+        .filter_map(|p| remote(p))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let query: Vec<(&str, &str)> = repos.iter().map(|r| ("repository", r.as_str())).collect();
+    let resp = match app
+        .client
+        .get(format!("{}/api/knowledge/manifests", app.backend))
+        .bearer_auth(&token)
+        .query(&query)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(json!({})),
+    };
+    let _ = app.check_auth_status(resp.status(), &token);
+    if !resp.status().is_success() {
         return Ok(json!({}));
     }
-    repos.insert("@environment".to_owned());
+    let Ok(payload) = resp.json::<Value>().await else {
+        return Ok(json!({}));
+    };
     let mut parts = Vec::new();
-    for repo in repos {
-        let resp = match app
-            .client
-            .get(format!("{}/api/knowledge/manifest", app.backend))
-            .bearer_auth(&token)
-            .query(&[("repository", repo.as_str())])
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let _ = app.check_auth_status(resp.status(), &token);
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(manifest) = resp.json::<Value>().await else {
-            continue;
-        };
-        if let Some(formatted) = manifest["formatted"].as_str().filter(|s| !s.trim().is_empty()) {
-            let label = manifest["repository"].as_str().unwrap_or(repo.as_str());
-            parts.push(format!("### {label}\n{formatted}"));
+    if let Some(libraries) = payload["libraries"].as_array() {
+        for lib in libraries {
+            if let Some(formatted) = lib["formatted"].as_str().filter(|s| !s.trim().is_empty()) {
+                let repo = lib["repository"].as_str().unwrap_or("");
+                let display = lib["display_name"].as_str().unwrap_or("").trim();
+                let heading = if !display.is_empty() && display != repo {
+                    format!("{display} ({repo})")
+                } else {
+                    repo.to_owned()
+                };
+                parts.push(format!("### {heading}\n{formatted}"));
+            }
         }
     }
     if parts.is_empty() {
         Ok(json!({}))
     } else {
-        let header = "DevContext 常用知识清单（按需调用 `read_knowledge` 读取全文；若需历史/低频背景请调用 `search_archive` 检索项目归档区）：";
+        let header = "DevContext 常用知识清单（按需调用 `read_knowledge` 读取全文，参数 `project` 填括号内或标题中的知识库标识；若需项目历史/低频背景请调用 `search_archive` 检索归档区）：";
         Ok(json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -927,7 +937,7 @@ async fn mcp(a: &App) -> Result<()> {
                             "properties":{
                                 "project":{
                                     "type":"string",
-                                    "description":"Target knowledge library identifier: Git remote URL of the repository, or '@environment' for the org-wide shared library."
+                                    "description":"Target knowledge library identifier: Git remote URL of a repository, or an '@<slug>' non-repo library (e.g. '@environment')."
                                 },
                                 "path":{
                                     "type":"string",
@@ -939,22 +949,22 @@ async fn mcp(a: &App) -> Result<()> {
                     },
                     {
                         "name":"write_knowledge",
-                        "description":"Write, update, delete, archive, or restore a knowledge document in DevContext. Call directly when the user asks to record or organize knowledge (no pre-flight permission check needed). All written Markdown MUST start with valid YAML Frontmatter (lowercase English slug 'name' + non-empty 'description' <= 500 chars) and contain zero plaintext secrets. If unauthorized (403) or over 64KB project budget (409), follow the returned guidance.",
+                        "description":"Write, update, delete, archive, or restore a knowledge document in DevContext. Call directly when the user asks to record or organize knowledge (no pre-flight permission check needed). All written Markdown MUST start with valid YAML Frontmatter (lowercase English slug 'name' + non-empty 'description' <= 500 chars) and contain zero plaintext secrets. If unauthorized (403) or over project budget (409), follow the returned guidance.",
                         "inputSchema":{
                             "type":"object",
                             "properties":{
                                 "project":{
                                     "type":"string",
-                                    "description":"Target knowledge library identifier: Git remote URL of a project repository, or '@environment' for the org-wide shared library."
+                                    "description":"Target knowledge library identifier: Git remote URL of a repository, or an '@<slug>' non-repo library (e.g. '@environment')."
                                 },
                                 "action":{
                                     "type":"string",
                                     "enum":["write","delete","archive","restore"],
-                                    "description":"Operation type: 'write' creates/updates a document; 'delete' permanently removes a wrong/obsolete document; 'archive' moves a low-frequency valid project doc to archive/; 'restore' moves an archived project doc back to active. ('archive' and 'restore' are project-only.)"
+                                    "description":"Operation type: 'write' creates/updates a document; 'delete' permanently removes a wrong/obsolete document; 'archive' moves a low-frequency valid repo doc to archive/; 'restore' moves an archived repo doc back to active. ('archive' and 'restore' apply only to Git-bound libraries.)"
                                 },
                                 "path":{
                                     "type":"string",
-                                    "description":"Target document path. For project repos: single-level lowercase English path under domain/, decisions/, external/, or runtime/ (e.g. 'runtime/deploy.md'), or 'archive/<category>/<slug>.md' for restore/delete. For '@environment': lowercase English slug directory/filename ending in .md."
+                                    "description":"Target document path. For Git-bound libraries: single-level lowercase English path under domain/, decisions/, external/, or runtime/ (e.g. 'runtime/deploy.md'), or 'archive/<category>/<slug>.md' for restore/delete. For '@<slug>' non-repo libraries: lowercase English slug directory/filename ending in .md."
                                 },
                                 "markdown":{
                                     "type":"string",
@@ -974,13 +984,13 @@ async fn mcp(a: &App) -> Result<()> {
                     },
                     {
                         "name":"search_archive",
-                        "description":"Search the archived cold zone (archive/) of a project knowledge library by keywords and optional category. Use when investigating historical decisions, retired modules, or low-frequency facts absent from the SessionStart active manifest. Not available for '@environment'.",
+                        "description":"Search the archived cold zone (archive/) of a Git-bound knowledge library by keywords and optional category. Use when investigating historical decisions, retired modules, or low-frequency facts absent from the SessionStart active manifest. Not available for '@<slug>' non-repo libraries.",
                         "inputSchema":{
                             "type":"object",
                             "properties":{
                                 "project":{
                                     "type":"string",
-                                    "description":"Git remote URL of the target project knowledge library (must be a project repo; '@environment' has no archive zone)."
+                                    "description":"Git remote URL of the target Git-bound knowledge library ('@<slug>' non-repo libraries have no archive zone)."
                                 },
                                 "query":{
                                     "type":"string",
