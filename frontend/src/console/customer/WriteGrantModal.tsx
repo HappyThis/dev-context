@@ -122,7 +122,7 @@ export function WriteGrantModal({
         <div className="flex items-start gap-2.5 rounded-[10px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)]/75 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--dc-warning)]">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <p className="m-0">
-            授权有效期内，被授权人的本机 Agent 可通过 MCP 直接整理和写入该知识库（仍受固定 4 分类、64KB 容量与防密钥泄露校验）。到期后权限自动收回，同一时间仅保留一个活跃授权。
+            授权有效期内，知识库将进入「临时写入锁定」（暂停分析与审批），被授权人的本机 Agent 可通过 MCP 直接写入、整理或归档（仍受 Frontmatter 规范与防密钥强校验）。到期或撤销后自动解锁。
           </p>
         </div>
 

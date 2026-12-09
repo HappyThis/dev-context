@@ -2,7 +2,7 @@ export type ConsoleScope = "admin" | "customer";
 
 export type AccessRole = "none" | "read" | "approve";
 
-export type KnowledgeCategory = "deployment" | "external" | "decisions" | "operations";
+export type KnowledgeCategory = "domain" | "decisions" | "external" | "runtime";
 
 export interface SessionAccount {
   id: string;
@@ -35,7 +35,9 @@ export interface AdminLibrary {
   reviewers: string[];
   roles: Record<string, AccessRole>;
   bytes: number;
-  limit: number;
+  limit: number | null;
+  active_count?: number;
+  archive_count?: number;
 }
 
 export interface WriteGrant {
@@ -56,6 +58,34 @@ export interface WriteGrantMember {
   access: AccessRole;
 }
 
+export interface InProgressRun {
+  id: string;
+  status: RunStatus;
+}
+
+export interface ActiveDocItem {
+  path: string;
+  name: string;
+  description: string;
+  title: string;
+  category: string;
+  bytes: number;
+  pinned?: boolean;
+}
+
+export interface ArchiveDocItem {
+  path: string;
+  active_path: string;
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  bytes: number;
+  archived_at: string | null;
+  reason: string;
+  snippet?: string;
+}
+
 export interface ProjectSummary {
   id: string;
   remote: string;
@@ -64,24 +94,32 @@ export interface ProjectSummary {
   head: string;
   can_approve: boolean;
   active_run: string | null;
+  in_progress_run: InProgressRun | null;
   pending: number;
   pending_events: number;
   pending_sessions: number;
+  active_count: number;
+  archive_count: number;
   knowledge_bytes: number;
-  knowledge_limit: number;
+  knowledge_limit: number | null;
   active_grant: WriteGrant | null;
 }
 
 export interface KnowledgeFiles {
   head?: string;
   remote?: string;
+  is_global?: boolean;
   files: Record<string, string>;
+  active_docs?: ActiveDocItem[];
+  archive_docs?: ArchiveDocItem[];
+  pinned_paths?: string[];
   bytes?: number;
-  limit?: number;
+  limit?: number | null;
   categories?: KnowledgeCategory[];
   pending_events?: number;
   pending_sessions?: number;
   active_grant?: WriteGrant | null;
+  in_progress_run?: InProgressRun | null;
 }
 
 export interface KnowledgeRevision {
@@ -90,15 +128,16 @@ export interface KnowledgeRevision {
   subject: string;
 }
 
-export type SuggestionAction = "add" | "modify" | "delete";
+export type SuggestionAction = "create" | "update" | "deprecate";
 
 export interface Suggestion {
   action: SuggestionAction;
-  path: string;
+  category: KnowledgeCategory;
   title: string;
+  summary: string;
+  content: string;
   reason: string;
   non_code_context: string | null;
-  markdown: string;
   evidence_seq: number;
   quote: string;
 }
@@ -112,7 +151,11 @@ export type RunStatus =
   | "queued"
   | "running"
   | "ready"
+  | "applying"
+  | "published"
+  | "apply_failed"
   | "approved"
+  | "cancelled"
   | "failed"
   | "incomplete"
   | "superseded";
@@ -126,6 +169,9 @@ export interface AnalysisRun {
   start_seq: number;
   end_seq: number;
   report_summary: string | null;
+  apply_summary?: string | null;
+  apply_error?: string | null;
+  apply_attempts?: number;
   suggestions: Suggestion[] | null;
   decisions: ItemDecision[] | null;
   approved_by: string | null;
@@ -144,8 +190,27 @@ export interface RunListItem {
   start_seq: number;
   end_seq: number;
   report_summary: string | null;
+  apply_summary?: string | null;
+  apply_error?: string | null;
+  apply_attempts?: number;
   items: number;
   published_head: string | null;
+}
+
+export interface RunCommitDiffFile {
+  path: string;
+  change: "added" | "modified" | "deleted";
+  is_archive: boolean;
+  before: string;
+  after: string;
+}
+
+export interface RunCommitDiff {
+  run_id: string;
+  status: RunStatus;
+  published_head: string;
+  apply_summary: string;
+  files: RunCommitDiffFile[];
 }
 
 export interface GatewayRepoStat {

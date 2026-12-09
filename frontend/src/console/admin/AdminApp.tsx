@@ -27,7 +27,7 @@ import { Modal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { apiFetch } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
-import { formatBytes, projectName, splitProjectName } from "@/lib/format";
+import { projectName, splitProjectName } from "@/lib/format";
 import type {
   AccountSearchResult,
   AdminLibrary,
@@ -531,8 +531,11 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                 ) : libraryPaths.length ? (
                   <LibraryReader
                     paths={libraryPaths}
-                    activePath={activeLibPath}
+                    activePath={activeLibPath === "index.md" ? "" : activeLibPath}
                     files={libraryDoc?.files ?? {}}
+                    activeDocs={libraryDoc?.active_docs}
+                    archiveDocs={libraryDoc?.archive_docs}
+                    isGlobal={libraryDoc?.is_global ?? libraryDoc?.remote === "@environment"}
                     baseHash={`#library/${libOrgId}/${encodeURIComponent(libId)}`}
                     articleId="published-file"
                     emptyText="此文件为空。"
@@ -800,7 +803,8 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                                         )}
                                         {blockedCount > 0 && <Badge tone="neutral">禁用 {blockedCount}</Badge>}
                                         <span className="ml-auto rounded-[6px] bg-[var(--dc-wash)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
-                                          {formatBytes(lib.bytes)} / {formatBytes(lib.limit)}
+                                          {lib.active_count ?? 0} 篇{isEnv ? "共享" : "常用"}
+                                          {!isEnv && (lib.archive_count ?? 0) > 0 ? ` · ${lib.archive_count} 归档` : ""}
                                         </span>
                                       </div>
                                     </td>

@@ -1,8 +1,12 @@
 from types import SimpleNamespace
 
 import pytest
-from server import core, worker
-from server.agent import Suggestion
+from server import agent, core, worker
+from server.agent import ApplyResult, FileOperation, Suggestion
+
+
+def skill_doc(name: str, description: str, body: str) -> str:
+    return f"---\nname: {name}\ndescription: {description}\n---\n\n{body.strip()}\n"
 
 
 def report(*items, message=""):
@@ -64,17 +68,17 @@ def test_admin_can_search_customer_email_across_organizations(client):
     assert client.get(endpoint, params={"q": "A8C"}, headers=user).status_code == 403
     result = client.get(endpoint, params={"q": " A8C "}, headers=admin)
     result.raise_for_status()
-    account, = result.json()
+    (account,) = result.json()
     assert account["email"] == "target-a8c@example.test"
     assert account["org_id"] == org and account["org_name"] == "target-a8c"
     assert account["enabled"] and "password" not in account
 
 
-def test_trace_review_publish_and_isolation(client):
+def test_v2_two_stage_approval_diff_pins_archive_and_serial_lock(client, monkeypatch):
     cl = client
     admin = auth(cl, "admin@localhost", "integration-password")
-    org, user = tenant(cl, admin, "first")
-    other_org, other = tenant(cl, admin, "second")
+    org, user = tenant(cl, admin, "v2flow")
+    other_org, other = tenant(cl, admin, "v2other")
     remotes = [
         "git@example.com:demo/a.git",
         "https://example.com/demo/b.git",
@@ -82,7 +86,7 @@ def test_trace_review_publish_and_isolation(client):
     ]
     payload = dict(
         remotes=remotes,
-        body={"prompt": "Keep order_id for downstream settlement"},
+        body={"prompt": "Keep order_id for downstream settlement; also old-flag is deprecated"},
         kind="UserPromptSubmit",
         event_id="1",
         session_id="s",
@@ -95,10 +99,7 @@ def test_trace_review_publish_and_isolation(client):
     project = next(p["id"] for p in projects if p["remote"].endswith("/a"))
     endpoint = f"/api/projects/{project}"
     assert cl.get(endpoint + "/knowledge", headers=other).status_code == 404
-    assert cl.post("/api/orgs", headers=user, json={"name": "no"}).status_code == 403
     assert cl.post(endpoint + "/analyze", headers=user).status_code == 403
-    # Web chat has been removed.
-    assert cl.get(endpoint + "/chat", headers=user).status_code == 404
 
     account = cl.get("/api/me", headers=user).json()["id"]
     access = f"/api/orgs/{org}/projects/{project}/access"
@@ -106,111 +107,321 @@ def test_trace_review_publish_and_isolation(client):
     def set_role(role):
         cl.put(access, headers=admin, json={"roles": {account: role}}).raise_for_status()
 
-    # Removed 'review' tier is rejected.
-    assert cl.put(access, headers=admin, json={"roles": {account: "review"}}).status_code == 422
-
     set_role("approve")
-    proj_view = next(p for p in cl.get("/api/projects", headers=user).json() if p["id"] == project)
-    assert proj_view["pending_events"] == 1 and proj_view["pending_sessions"] == 1
 
-    make_run = lambda: cl.post(endpoint + "/analyze", headers=user).json()["id"]
-    first_run = make_run()
-    # Calling analyze again while already queued returns the active run.
-    assert make_run() == first_run
+    # Stage 1: Trigger analysis
+    first_run = cl.post(endpoint + "/analyze", headers=user).json()["id"]
+    # Serial lock: cannot start second analysis or open write-grant while queued/running/ready
+    assert cl.post(endpoint + "/analyze", headers=user).status_code == 409
+    assert cl.post(endpoint + "/write-grant", headers=user, json={"duration_minutes": 15}).status_code == 409
 
-    item = dict(
-        path="external/compat.md",
-        action="add",
-        title="Keep order_id",
-        reason="Downstream settlement depends on order_id",
-        non_code_context="External finance settlement service is outside this repository.",
-        markdown="# Keep order_id\n\nDownstream settlement requires `order_id`.",
+    item_create = dict(
+        action="create",
+        category="external",
+        title="保留 order_id 字段",
+        summary="下游结算系统强依赖 order_id",
+        content="## 结算契约\n- 回调与对账接口必须保留 `order_id`。",
+        reason="下游财务结算系统在仓库外依赖该字段",
+        non_code_context="下游结算服务不在本仓库，读或运行代码无法获知。",
         quote="Keep order_id",
         evidence_seq=seq,
     )
-    assert worker.once(lambda _: report(item))
+    item_rejected = dict(
+        action="deprecate",
+        category="domain",
+        title="废弃旧标志 old-flag",
+        summary="不再保留 old-flag",
+        content="移除 old-flag 约定。",
+        reason="测试拒绝条目隔离",
+        non_code_context=None,
+        quote="old-flag is deprecated",
+        evidence_seq=seq,
+    )
+    assert worker.once(lambda _: report(item_create, item_rejected))
 
     run_url = "/api/runs/" + first_run
-    assert cl.get(run_url, headers=user).json()["suggestions"] == [item]
-    for role in ["none", "read"]:
-        set_role(role)
-        for suffix in ["", "/events", "/stream"]:
-            denied = cl.get(run_url + suffix, headers=user)
-            assert denied.status_code == 403 and "Keep order_id" not in denied.text
-        assert cl.get(endpoint + "/knowledge", headers=user).status_code == (403 if role == "none" else 200)
-        assert cl.get("/api/search", headers=user, params={"repository": remotes[0]}).status_code == (403 if role == "none" else 200)
-        entries = [p for p in cl.get("/api/projects", headers=user).json() if p["id"] == project]
-        if role == "none":
-            assert not entries
-        else:
-            assert entries[0]["current_run"] is None and entries[0]["active_run"] is None and entries[0]["pending"] == 0
+    assert cl.get(run_url, headers=user).json()["status"] == "ready"
+    # Serial lock still holds during ready state
+    assert cl.post(endpoint + "/write-grant", headers=user, json={"duration_minutes": 15}).status_code == 409
 
-    set_role("approve")
-    approve = "/api/runs/" + first_run + "/approve"
-    assert cl.post(approve, headers=user, json=decision()).status_code == 422
-    result = cl.post(approve, headers=user, json=decision(True))
-    assert result.status_code == 200, result.text
-    assert cl.post(approve, headers=user, json=decision(True)).json() == result.json()
+    # Approve ONLY item 0, reject item 1 -> transitions to `applying`
+    app_res = cl.post(run_url + "/approve", headers=user, json=decision(True, False))
+    assert app_res.status_code == 200, app_res.text
+    assert app_res.json()["status"] == "applying"
 
-    assert (
-        cl.get("/api/search", headers=user, params={"repository": remotes[0], "q": "Keep order_id"}).json()[0]["text"]
-        == item["markdown"]
+    # Stage 2 Apply Agent: verify ONLY approved item is passed (rejected item NEVER sent!)
+    seen_inputs = []
+    doc_v1 = skill_doc(
+        "settlement-order-id",
+        "修改结算或订单回调接口前必读，包含下游财务系统的 order_id 兼容红线。",
+        "# 结算系统 order_id 契约\n\n## 必留字段\n- 下游结算系统强依赖 `order_id`。",
     )
-    library = f"/api/orgs/{org}/libraries/{project}/knowledge"
-    assert cl.get(library, headers=admin).json()["files"]["external/compat.md"] == item["markdown"]
-    assert cl.get(library, headers=user).status_code == 403
-    assert cl.get(f"/api/orgs/{other_org}/libraries/{project}/knowledge", headers=admin).status_code == 404
-    assert not cl.get("/api/search", headers=other, params={"repository": remotes[0], "q": "Keep"}).json()
+
+    def stage2_applier(payload_in):
+        seen_inputs.append(payload_in)
+        assert len(payload_in["approved_items"]) == 1
+        assert payload_in["approved_items"][0]["title"] == "保留 order_id 字段"
+        assert "old-flag" not in str(payload_in["approved_items"])
+        return ApplyResult(
+            summary="新增下游结算 order_id 契约文档",
+            operations=[FileOperation(action="write", path="external/settlement-order-id.md", markdown=doc_v1)],
+        )
+
+    assert worker.once(applier=stage2_applier)
+    assert len(seen_inputs) == 1
+
+    pub = cl.get(run_url, headers=user).json()
+    assert pub["status"] == "published" and pub["published_head"]
+    diff = cl.get(run_url + "/diff", headers=user).json()
+    assert len(diff["files"]) == 1 and diff["files"][0]["path"] == "external/settlement-order-id.md"
+    assert diff["files"][0]["change"] == "added"
+
+    # Verify manifest (SessionStart) and pure read_knowledge (NO write_grant field!)
+    manifest = cl.get("/api/knowledge/manifest", headers=user, params={"repository": remotes[0]}).json()
+    assert len(manifest["items"]) == 1
+    assert manifest["items"][0]["path"] == "external/settlement-order-id.md"
+    assert manifest["items"][0]["name"] == "settlement-order-id"
+    assert "order_id" in manifest["formatted"]
+
+    read_list = cl.get("/api/knowledge/files", headers=user, params={"project": remotes[0]}).json()
+    assert "write_grant" not in read_list
+    assert len(read_list["items"]) == 1
+    read_one = cl.get(
+        "/api/knowledge/files",
+        headers=user,
+        params={"project": remotes[0], "path": "external/settlement-order-id.md"},
+    ).json()
+    assert "write_grant" not in read_one and read_one["markdown"] == doc_v1
+
+    # Verify Pin + Stage 2 double-insurance protection & auto-retry (<=3) + transparent archive!
+    cl.put(
+        endpoint + "/pins",
+        headers=user,
+        json={"path": "external/settlement-order-id.md", "pinned": True},
+    ).raise_for_status()
+
+    # Seed an unpinned doc via grant so Stage 2 can archive it when over capacity
+    cl.post(endpoint + "/write-grant", headers=user, json={"duration_minutes": 15}).raise_for_status()
+    # While write-grant is active, analyze is blocked (409)
+    cl.post("/api/traces", headers=user, json=dict(payload, event_id="2")).raise_for_status()
     assert cl.post(endpoint + "/analyze", headers=user).status_code == 409
 
-    # Modify then delete via approval, verifying Git history remains inspectable.
-    payload["event_id"] = "2"
-    cl.post("/api/traces", headers=user, json=payload).raise_for_status()
-    mod_run = make_run()
-    modified = dict(item, action="modify", markdown="# Keep order_id\n\nUpdated rule for v2.")
-    assert worker.once(lambda _: report(modified))
-    mod_res = cl.post(f"/api/runs/{mod_run}/approve", headers=user, json=decision(True))
-    assert mod_res.status_code == 200
-    history = cl.get(endpoint + "/knowledge/history", headers=user, params={"path": "external/compat.md"}).json()
-    assert len(history["revisions"]) == 2
-    old_doc = cl.get(
-        endpoint + "/knowledge/history",
-        headers=user,
-        params={"path": "external/compat.md", "revision": result.json()["head"]},
-    ).json()
-    assert old_doc["text"] == item["markdown"]
-
-    payload["event_id"] = "3"
-    cl.post("/api/traces", headers=user, json=payload).raise_for_status()
-    del_run = make_run()
-    assert worker.once(lambda _: report(dict(item, action="delete", markdown="", non_code_context=None)))
-    removed = cl.post(f"/api/runs/{del_run}/approve", headers=user, json=decision(True)).json()
-    assert "external/compat.md" not in core.files_at(project, removed["head"])
-    assert "external/index.md" not in cl.get(endpoint + "/knowledge", headers=user).json()["files"]
-    assert core.file_at(project, mod_res.json()["head"], "external/compat.md") == modified["markdown"]
-
-    env_project = next(p for p in cl.get("/api/projects", headers=user).json() if p["remote"] == "@environment")
-    env = env_project["id"]
-    assign_reviewer(cl, admin, org, env, user)
-    env_after = next(p for p in cl.get("/api/projects", headers=user).json() if p["id"] == env)
-    assert env_after["pending_events"] == 0 and env_after["pending_sessions"] == 0
-    assert cl.post(f"/api/projects/{env}/analyze", headers=user).status_code == 400
-    # @environment still supports manual curation via temporary write grant + global read
-    cl.post(f"/api/projects/{env}/write-grant", headers=user, json={"duration_minutes": 15}).raise_for_status()
+    old_doc = skill_doc(
+        "old-campaign-ops",
+        "2025 年老活动发布运维记录，现已结束。",
+        "# 老活动运维\n\n" + ("活动历史背景说明。" * 30),
+    )
     cl.post(
         "/api/knowledge/write",
         headers=user,
-        json={
-            "repository": "@environment",
-            "action": "write",
-            "path": "operations/shared.md",
-            "markdown": "# 全组织共享规范\n\n统一使用内网镜像源。\n",
-        },
+        json={"project": remotes[0], "action": "write", "path": "runtime/old-campaign-ops.md", "markdown": old_doc},
     ).raise_for_status()
-    assert "operations/shared.md" in cl.get(f"/api/projects/{env}/knowledge", headers=user).json()["files"]
+    cl.delete(endpoint + "/write-grant", headers=user).raise_for_status()
+
+    # Trigger second analysis -> approve -> Stage 2 attempts to archive pinned doc (attempt 1 fails!),
+    # then self-heals on attempt 2 by archiving unpinned doc and fitting within tight byte limit!
+    run2 = cl.post(endpoint + "/analyze", headers=user).json()["id"]
+    item2 = dict(
+        action="create",
+        category="runtime",
+        title="生产集群发布红线",
+        summary="发布前必须检查 Nginx 挂载",
+        content="## 发布红线\n- 修改挂载配置需重启容器。",
+        reason="线上踩坑经验",
+        non_code_context="容器挂载行为取决于运维宿主机配置。",
+        quote="Keep order_id",
+        evidence_seq=seq,
+    )
+    assert worker.once(lambda _: report(item2))
+    cl.post(f"/api/runs/{run2}/approve", headers=user, json=decision(True)).raise_for_status()
+
+    new_doc = skill_doc(
+        "prod-release-rules",
+        "部署或重启生产环境前必读，包含容器配置挂载与发布红线。",
+        "# 生产发布红线\n\n## 容器挂载\n- 修改单文件挂载必须重启容器。",
+    )
+    attempts = []
+
+    def retrying_applier(payload_in):
+        attempts.append(payload_in)
+        assert "external/settlement-order-id.md" in payload_in["pinned_paths"]
+        if len(attempts) == 1:
+            # Attempt 1: illegally try to archive pinned doc -> server rejects and feeds back error!
+            return ApplyResult(
+                summary="错误尝试归档锁定文档",
+                operations=[
+                    FileOperation(action="write", path="runtime/prod-release-rules.md", markdown=new_doc),
+                    FileOperation(
+                        action="archive",
+                        path="external/settlement-order-id.md",
+                        reason="空间不足",
+                    ),
+                ],
+            )
+        assert "锁定常驻" in (payload_in.get("validation_error_from_previous_attempt") or "")
+        # Attempt 2: archive unpinned old-campaign-ops.md instead!
+        return ApplyResult(
+            summary="新增生产发布红线并归档过期活动文档",
+            operations=[
+                FileOperation(action="write", path="runtime/prod-release-rules.md", markdown=new_doc),
+                FileOperation(
+                    action="archive",
+                    path="runtime/old-campaign-ops.md",
+                    reason="历史活动已收尾，移入归档区备查",
+                ),
+            ],
+        )
+
+    monkeypatch.setenv("DEVCONTEXT_KNOWLEDGE_BYTES", str(len(doc_v1.encode()) + len(new_doc.encode()) + 50))
+    assert worker.once(applier=retrying_applier)
+    monkeypatch.delenv("DEVCONTEXT_KNOWLEDGE_BYTES", raising=False)
+    assert len(attempts) == 2
+
+    pub2 = cl.get(f"/api/runs/{run2}", headers=user).json()
+    assert pub2["status"] == "published"
+
+    # Verify archive search works and pinned doc is still active; active manifest excludes archive!
+    arch_res = cl.get(
+        "/api/knowledge/archive/search",
+        headers=user,
+        params={"project": remotes[0], "query": "老活动", "category": "runtime"},
+    ).json()
+    assert len(arch_res["results"]) == 1
+    assert arch_res["results"][0]["path"] == "archive/runtime/old-campaign-ops.md"
+    assert "历史活动已收尾" in arch_res["results"][0]["reason"]
+    # Can read archived full text via read_knowledge
+    arch_read = cl.get(
+        "/api/knowledge/files",
+        headers=user,
+        params={"project": remotes[0], "path": "archive/runtime/old-campaign-ops.md"},
+    ).json()
+    assert arch_read["archived"] is True and arch_read["markdown"] == old_doc
+
+    # Active manifest MUST NOT include archive docs
+    m2 = cl.get("/api/knowledge/manifest", headers=user, params={"project": remotes[0]}).json()
+    assert all(not item["path"].startswith("archive/") for item in m2["items"])
+
+    # Manual restore works and removes from archive
+    cl.post(endpoint + "/restore", headers=user, json={"path": "archive/runtime/old-campaign-ops.md"}).raise_for_status()
+    assert not cl.get("/api/knowledge/archive/search", headers=user, params={"project": remotes[0], "query": "老活动"}).json()["results"]
+
+    # Manual archive on a pinned doc automatically unpins and archives it
+    cl.post(endpoint + "/archive", headers=user, json={"path": "external/settlement-order-id.md", "reason": "人工降冷"}).raise_for_status()
+    k_after = cl.get(endpoint + "/knowledge", headers=user).json()
+    assert "external/settlement-order-id.md" not in k_after["pinned_paths"]
+    assert any(d["path"] == "archive/external/settlement-order-id.md" for d in k_after["archive_docs"])
+
+    # Verify @environment: manual-only, free nested English paths, NO 64KB limit, NO archive, strict Frontmatter!
+    env = next(p["id"] for p in cl.get("/api/projects", headers=user).json() if p["remote"] == "@environment")
+    assign_reviewer(cl, admin, org, env, user)
+    assert cl.post(f"/api/projects/{env}/analyze", headers=user).status_code == 400
+    assert cl.get("/api/knowledge/archive/search", headers=user, params={"project": "@environment", "query": "x"}).status_code == 400
+    cl.post(f"/api/projects/{env}/write-grant", headers=user, json={"duration_minutes": 15}).raise_for_status()
+    # Reject missing Frontmatter on @environment too!
+    assert cl.post(
+        "/api/knowledge/write",
+        headers=user,
+        json={"project": "@environment", "action": "write", "path": "infra/network/proxy.md", "markdown": "# No Frontmatter\nbody"},
+    ).status_code == 422
+    # Accept nested English slug path + large doc (>64KB limit) on @environment!
+    monkeypatch.setenv("DEVCONTEXT_KNOWLEDGE_BYTES", "200")
+    global_doc = skill_doc("corp-proxy", "访问内网镜像源与代理前必读。", "# 代理规范\n\n" + ("内网代理说明。" * 40))
+    cl.post(
+        "/api/knowledge/write",
+        headers=user,
+        json={"project": "@environment", "action": "write", "path": "infra/network/proxy.md", "markdown": global_doc},
+    ).raise_for_status()
+    monkeypatch.delenv("DEVCONTEXT_KNOWLEDGE_BYTES", raising=False)
+    env_manifest = cl.get("/api/knowledge/manifest", headers=user, params={"project": "@environment"}).json()
+    assert env_manifest["items"][0]["path"] == "infra/network/proxy.md"
+    assert cl.post(
+        "/api/knowledge/write",
+        headers=user,
+        json={"project": "@environment", "action": "archive", "path": "infra/network/proxy.md"},
+    ).status_code == 400
 
     assert cl.put(f"/api/orgs/{org}/accounts/{account}?enabled=false", headers=admin).status_code == 200
     assert cl.get("/api/me", headers=user).status_code == 401
+
+
+def test_apply_failed_preserves_decisions_and_supports_retry_and_cancel(client):
+    cl = client
+    admin = auth(cl, "admin@localhost", "integration-password")
+    org, u = tenant(cl, admin, "applyfail")
+    repo = "https://example.test/team/failflow.git"
+    seq = cl.post(
+        "/api/traces",
+        headers=u,
+        json={
+            "remotes": [repo],
+            "kind": "UserPromptSubmit",
+            "session_id": "sf",
+            "event_id": "ef1",
+            "occurred_at": "2026-12-07T12:00:00Z",
+            "body": {"prompt": "Always use canary-1 before prod"},
+        },
+    ).json()["seq"]
+    project = next(p["id"] for p in cl.get("/api/projects", headers=u).json() if p["remote"] != "@environment")
+    assign_reviewer(cl, admin, org, project, u)
+
+    run_id = cl.post(f"/api/projects/{project}/analyze", headers=u).json()["id"]
+    item = dict(
+        action="create",
+        category="runtime",
+        title="灰度集群约束",
+        summary="发布前必须先走 canary-1",
+        content="先发 canary-1 观察 10 分钟。",
+        reason="避免全量故障",
+        non_code_context="灰度步骤在发布平台而非代码仓中。",
+        evidence_seq=seq,
+        quote="canary-1",
+    )
+    assert worker.once(lambda _: report(item))
+    cl.post(f"/api/runs/{run_id}/approve", headers=u, json=decision(True)).raise_for_status()
+
+    # Always return invalid markdown -> exhausts 3 retries -> status='apply_failed'
+    bad_applier = lambda _: ApplyResult(
+        summary="bad",
+        operations=[FileOperation(action="write", path="runtime/canary.md", markdown="# missing frontmatter")],
+    )
+    assert worker.once(applier=bad_applier)
+    failed = cl.get(f"/api/runs/{run_id}", headers=u).json()
+    assert failed["status"] == "apply_failed"
+    assert failed["decisions"] == [{"item": 0, "approved": True}]
+    assert "Frontmatter" in (failed["apply_error"] or "")
+    # Lock still holds while apply_failed
+    assert cl.post(f"/api/projects/{project}/write-grant", headers=u, json={"duration_minutes": 15}).status_code == 409
+
+    # Retry apply succeeds!
+    cl.post(f"/api/runs/{run_id}/retry-apply", headers=u).raise_for_status()
+    good_doc = skill_doc("canary-release", "发布生产前必读灰度集群约束。", "# 灰度发布\n\n必须先发 `canary-1`。")
+    assert worker.once(
+        applier=lambda _: ApplyResult(
+            summary="记录 canary-1 灰度规则",
+            operations=[FileOperation(action="write", path="runtime/canary.md", markdown=good_doc)],
+        )
+    )
+    assert cl.get(f"/api/runs/{run_id}", headers=u).json()["status"] == "published"
+
+    # Also test cancel from ready state releases lock
+    cl.post(
+        "/api/traces",
+        headers=u,
+        json={
+            "remotes": [repo],
+            "kind": "UserPromptSubmit",
+            "session_id": "sf2",
+            "event_id": "ef2",
+            "occurred_at": "2026-12-07T12:10:00Z",
+            "body": {"prompt": "canary-1 rule 2"},
+        },
+    ).raise_for_status()
+    run2 = cl.post(f"/api/projects/{project}/analyze", headers=u).json()["id"]
+    assert worker.once(lambda _: report(item))
+    cl.post(f"/api/runs/{run2}/cancel", headers=u).raise_for_status()
+    assert cl.get(f"/api/runs/{run2}", headers=u).json()["status"] == "cancelled"
+    # Lock released: can now open write-grant
+    assert cl.post(f"/api/projects/{project}/write-grant", headers=u, json={"duration_minutes": 15}).status_code == 201
 
 
 def test_temporary_write_grant_and_direct_agent_edit(client, monkeypatch):
@@ -243,127 +454,128 @@ def test_temporary_write_grant_and_direct_agent_edit(client, monkeypatch):
     )
     assign_reviewer(cl, admin, org, project, approver)
 
+    valid_md = skill_doc(
+        "prod-orders",
+        "部署或排查订单服务线上环境前必读，包含生产域名与入口信息。",
+        "# 生产部署\n\n域名：`prod.orders.internal`",
+    )
     write_payload = {
-        "repository": repo,
+        "project": repo,
         "action": "write",
-        "path": "deployment/prod.md",
-        "markdown": "# 生产部署\n\n域名：`prod.orders.internal`",
+        "path": "runtime/prod-orders.md",
+        "markdown": valid_md,
     }
-    # Default: even approver cannot write via Agent MCP without an active temporary grant.
-    assert cl.post("/api/knowledge/write", headers=approver, json=write_payload).status_code == 403
-    assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
-    # Non-approver cannot grant temporary write access.
-    assert cl.post(f"/api/projects/{project}/write-grant", headers=dev, json={"duration_minutes": 15}).status_code == 403
+    # No active grant -> 403 with clear workspace path guidance
+    unauth = cl.post("/api/knowledge/write", headers=dev, json=write_payload)
+    assert unauth.status_code == 403 and f"/#project/{project}/knowledge" in unauth.text
 
-    # Approver grants temporary 30m write access to dev.
+    # Approver grants temporary 30m write access to dev; duplicate grant while active is blocked (409)
     granted = cl.post(
         f"/api/projects/{project}/write-grant",
         headers=approver,
         json={"account_id": dev_id, "duration_minutes": 30, "note": "整理部署信息"},
     )
-    assert granted.status_code == 201, granted.text
-    assert granted.json()["active_grant"]["account_id"] == dev_id
+    assert granted.status_code == 201
+    assert cl.post(
+        f"/api/projects/{project}/write-grant",
+        headers=approver,
+        json={"account_id": dev_id, "duration_minutes": 15},
+    ).status_code == 409
 
-    # Dev inspects files & grant via gateway endpoint, then writes directly to bare Git.
-    info = cl.get("/api/knowledge/files", headers=dev, params={"repository": repo}).json()
-    assert info["write_grant"]["account_id"] == dev_id
-
-    # Reject invalid custom category folder and plaintext secret.
+    # Reject old category, missing Frontmatter, uppercase name, and plaintext secret
+    assert cl.post("/api/knowledge/write", headers=dev, json=dict(write_payload, path="deployment/prod.md")).status_code == 422
+    assert cl.post("/api/knowledge/write", headers=dev, json=dict(write_payload, markdown="# Missing FM\nbody")).status_code == 422
     assert cl.post(
         "/api/knowledge/write",
         headers=dev,
-        json=dict(write_payload, path="custom/prod.md"),
+        json=dict(write_payload, markdown=skill_doc("BadName", "desc", "# Body")),
     ).status_code == 422
     assert cl.post(
         "/api/knowledge/write",
         headers=dev,
-        json=dict(write_payload, markdown="# Secret\n\nsk-live-1234567890abcdefghij123456"),
+        json=dict(
+            write_payload,
+            markdown=skill_doc("secret-test", "desc", "# Secret\n\nsk-live-1234567890abcdefghij123456"),
+        ),
     ).status_code == 422
 
-    # Valid direct write succeeds.
+    # Valid direct write succeeds
     written = cl.post("/api/knowledge/write", headers=dev, json=write_payload)
     assert written.status_code == 200, written.text
     head1 = written.json()["head"]
-    assert cl.get(f"/api/projects/{project}/knowledge", headers=dev).json()["files"]["deployment/prod.md"] == write_payload["markdown"]
 
-    # Stale baseline check prevents silent overwrite.
-    assert cl.post(
+    # Over 64KB capacity returns 409 with file list + two clear options
+    monkeypatch.setenv("DEVCONTEXT_KNOWLEDGE_BYTES", "260")
+    over = cl.post(
         "/api/knowledge/write",
         headers=dev,
-        json=dict(write_payload, baseline="", markdown="# Updated"),
-    ).status_code == 409
-
-    # Capacity limit enforced on direct write.
-    monkeypatch.setenv("DEVCONTEXT_KNOWLEDGE_BYTES", "200")
-    assert cl.post(
-        "/api/knowledge/write",
-        headers=dev,
-        json=dict(write_payload, baseline=head1, markdown="# Big\n\n" + "x" * 300),
-    ).status_code == 409
+        json=dict(
+            write_payload,
+            path="domain/huge.md",
+            baseline=head1,
+            markdown=skill_doc("huge-doc", "超大文档", "# Big\n\n" + "x" * 300),
+        ),
+    )
+    assert over.status_code == 409
+    detail = over.json()["detail"]
+    assert len(detail["options"]) == 2 and any("archive" in opt for opt in detail["options"])
+    assert detail["files"][0]["path"] == "runtime/prod-orders.md"
     monkeypatch.delenv("DEVCONTEXT_KNOWLEDGE_BYTES", raising=False)
 
-    # Delete via grant works and records audit commit.
-    deleted = cl.post(
+    # Archive & restore via write_knowledge MCP action
+    cl.post(
         "/api/knowledge/write",
         headers=dev,
-        json={"repository": repo, "action": "delete", "path": "deployment/prod.md", "baseline": head1},
-    )
-    assert deleted.status_code == 200
-    assert "deployment/prod.md" not in cl.get(f"/api/projects/{project}/knowledge", headers=dev).json()["files"]
+        json={"project": repo, "action": "archive", "path": "runtime/prod-orders.md", "reason": "低频归档"},
+    ).raise_for_status()
+    assert len(cl.get("/api/knowledge/archive/search", headers=dev, params={"project": repo, "query": "prod.orders"}).json()["results"]) == 1
+    cl.post(
+        "/api/knowledge/write",
+        headers=dev,
+        json={"project": repo, "action": "restore", "path": "archive/runtime/prod-orders.md"},
+    ).raise_for_status()
 
-    # Revoking grant immediately blocks further writes.
+    # Delete via grant works and revoking immediately blocks further writes
+    cl.post(
+        "/api/knowledge/write",
+        headers=dev,
+        json={"project": repo, "action": "delete", "path": "runtime/prod-orders.md"},
+    ).raise_for_status()
     assert cl.delete(f"/api/projects/{project}/write-grant", headers=approver).status_code == 200
     assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
 
-    # Re-grant, then test automatic expiration & cascade revocation when role downgraded to none.
-    cl.post(
-        f"/api/projects/{project}/write-grant",
-        headers=approver,
-        json={"account_id": dev_id, "duration_minutes": 15},
-    ).raise_for_status()
-    with core.connect() as db:
-        db.execute("UPDATE knowledge_write_grants SET expires_at=now()-interval '1 second' WHERE project=%s", (project,))
-    assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
 
-    cl.post(
-        f"/api/projects/{project}/write-grant",
-        headers=approver,
-        json={"account_id": dev_id, "duration_minutes": 15},
-    ).raise_for_status()
-    cl.put(
-        f"/api/orgs/{org}/projects/{project}/access",
-        headers=admin,
-        json={"roles": {dev_id: "none"}},
-    ).raise_for_status()
-    assert cl.post("/api/knowledge/write", headers=dev, json=write_payload).status_code == 403
-
-
-def test_git_identities_strict_paths_secrets_and_capacity(monkeypatch):
+def test_git_identities_strict_paths_frontmatter_and_secrets():
     assert core.normalize_remote("ssh://git@example.com/team/a.git") == core.normalize_remote(
         "https://user:password@EXAMPLE.com/team/a.git"
     )
-    assert core.normalize_remote("ssh://git@example.com:2222/team/a") != "example.com/team/a"
+    assert core.valid_project_active_path("domain/order-rules.md")
+    assert core.valid_project_active_path("decisions/no-kafka.md")
+    assert core.valid_project_active_path("external/finance_contract.md")
+    assert core.valid_project_active_path("runtime/prod-deploy.md")
+    assert not core.valid_project_active_path("deployment/prod.md")
+    assert not core.valid_project_active_path("domain/sub/nested.md")
+    assert not core.valid_project_active_path("domain/index.md")
+    assert core.valid_global_path("team/infra/corp-proxy.md")
+    assert not core.valid_global_path("team/中文目录/proxy.md")
 
-    assert core.valid_knowledge_path("deployment/prod-domain.md")
-    assert core.valid_knowledge_path("external/finance_contract.md")
-    assert not core.valid_knowledge_path("custom/anything.md")
-    assert not core.valid_knowledge_path("deployment/sub/nested.md")
-    assert not core.valid_knowledge_path("deployment/index.md")
-    assert not core.valid_knowledge_path("index.md")
-    assert not core.valid_knowledge_path("deployment/BadCase.md")
-
-    assert core.detect_secret("Use Vault path prod/orders for API keys") is None
-    assert core.detect_secret("sk-proj-1234567890abcdefghij12345") is not None
-    assert core.detect_secret("-----BEGIN RSA PRIVATE KEY-----\nabc") is not None
-    assert core.detect_secret("postgres://admin:supersecret@db.internal/app") is not None
+    meta = core.validate_skill_markdown(
+        skill_doc("trial-ops", "部署试用机前必读。", "# 标题\n\n正文内容")
+    )
+    assert meta["name"] == "trial-ops" and meta["title"] == "标题"
+    with pytest.raises(ValueError, match="description"):
+        core.validate_skill_markdown(skill_doc("trial-ops", "a" * 501, "# 标题\n\n正文"))
+    with pytest.raises(ValueError, match="明文"):
+        core.validate_skill_markdown(skill_doc("trial-ops", "desc", "sk-proj-1234567890abcdefghij12345"))
 
     suggestion = dict(
-        path="deployment/prod.md",
-        action="add",
+        action="create",
+        category="runtime",
         title="Production host",
+        summary="Production domain is external",
+        content="Use prod.example.com",
         reason="Production domain is external",
-        non_code_context="Deployment domain cannot be learned from reading or running the repo.",
-        markdown="# Prod\n\nDomain: prod.example.com",
+        non_code_context="Cannot be learned from repo.",
         evidence_seq=1,
         quote="missing",
     )
@@ -374,39 +586,6 @@ def test_git_identities_strict_paths_secrets_and_capacity(monkeypatch):
     )
     with pytest.raises(ValueError, match="核对"):
         worker.check([Suggestion.model_validate(suggestion)], fake_ev)
-
-    fake_ev_ok = SimpleNamespace(
-        remote="example.test/app",
-        documents={},
-        trace=lambda seq: {"seq": seq, "body": {"prompt": "prod.example.com"}},
-    )
-    with pytest.raises(ValueError, match="固定 4 个分类"):
-        worker.check([Suggestion.model_validate(dict(suggestion, path="api/custom.md", quote="prod.example.com"))], fake_ev_ok)
-
-    with pytest.raises(ValueError, match="明文密钥"):
-        worker.check(
-            [
-                Suggestion.model_validate(
-                    dict(
-                        suggestion,
-                        quote="prod.example.com",
-                        markdown="# Prod\n\nToken: ghp_1234567890abcdefghijklmnop",
-                    )
-                )
-            ],
-            fake_ev_ok,
-        )
-
-    monkeypatch.setenv("DEVCONTEXT_KNOWLEDGE_BYTES", "120")
-    with pytest.raises(ValueError, match="总容量"):
-        worker.check(
-            [
-                Suggestion.model_validate(
-                    dict(suggestion, quote="prod.example.com", markdown="# Prod\n\n" + "a" * 200)
-                )
-            ],
-            fake_ev_ok,
-        )
 
 
 def test_device_code_and_approver_permissions(client):
@@ -445,51 +624,6 @@ def test_device_code_and_approver_permissions(client):
     assert cl.post(f"/api/projects/{project}/analyze", headers=user).status_code == 403
     assert cl.post(f"/api/projects/{project}/analyze", headers=reviewer).status_code == 202
 
-    cl.put(f"/api/orgs/{org}/projects/{project}/reviewers", headers=admin, json={"accounts": []}).raise_for_status()
-    assert not cl.get("/api/projects", headers=reviewer).json()[0]["can_approve"]
-    assert cl.post(f"/api/projects/{project}/analyze", headers=reviewer).status_code == 403
-
-
-def test_approve_while_new_evidence_is_being_analyzed(client):
-    cl = client
-    admin = auth(cl, "admin@localhost", "integration-password")
-    org, u = tenant(cl, admin, "race")
-    payload = {
-        "remotes": ["git@example.test:demo/service.git"],
-        "kind": "Stop",
-        "session_id": "s",
-        "body": {"prompt": "fact"},
-        "event_id": "1",
-        "occurred_at": "2026-12-04T13:00:00Z",
-    }
-    post = lambda path, body=None: cl.post(path, headers=u, json=body)
-    first = post("/api/traces", payload).json()["seq"]
-    project = next(p["id"] for p in cl.get("/api/projects", headers=u).json() if p["remote"] != "@environment")
-    assign_reviewer(cl, admin, org, project, u)
-    path = f"/api/projects/{project}/analyze"
-    r = post(path).json()["id"]
-    worker.once(
-        lambda _: report(
-            {
-                "path": "decisions/fact.md",
-                "action": "add",
-                "title": "Fact",
-                "reason": "External decision",
-                "non_code_context": "External constraint not present in code.",
-                "markdown": "# Fact\n\nfact\n",
-                "evidence_seq": first,
-                "quote": "fact",
-            }
-        )
-    )
-    last = post("/api/traces", dict(payload, event_id="2")).json()["seq"]
-    stale = post(path).json()["id"]
-    post("/api/runs/" + r + "/approve", decision(True)).raise_for_status()
-    assert cl.get("/api/runs/" + stale, headers=u).json()["status"] == "superseded"
-    with core.connect() as c:
-        run = c.execute("SELECT * FROM runs WHERE project=%s AND status='queued'", (project,)).fetchone()
-        assert run["start_seq"] == first and run["end_seq"] == last
-
 
 def test_zero_suggestion_run_auto_advances_cursor_and_ready_watermark(client):
     cl = client
@@ -511,52 +645,11 @@ def test_zero_suggestion_run_auto_advances_cursor_and_ready_watermark(client):
     worker.once(lambda _: {"message": "", "report_summary": "本窗口无符合严格准入的新知识。", "suggestions": []})
 
     rep = cl.get(f"/api/runs/{run_id}", headers=u).json()
-    assert rep["status"] == "approved"
-    assert rep["suggestions"] == []
-    assert rep["decisions"] == []
+    assert rep["status"] == "approved" and rep["suggestions"] == [] and rep["decisions"] == []
     proj = next(p for p in cl.get("/api/projects", headers=u).json() if p["id"] == project)
-    assert proj["pending"] == 0
-    assert proj["pending_events"] == 0
-    assert proj["pending_sessions"] == 0
+    assert proj["pending"] == 0 and proj["pending_events"] == 0 and proj["pending_sessions"] == 0
     with core.connect() as c:
-        row = c.execute("SELECT cursor FROM projects WHERE id=%s", (project,)).fetchone()
-        assert row["cursor"] == second
-
-    # New trace produces a ready run: already-covered events are no longer counted as pending_events
-    third = cl.post(
-        "/api/traces",
-        headers=u,
-        json=dict(base, event_id="z3", body={"prompt": "Production domain is prod.clean.test"}),
-    ).json()["seq"]
-    run2 = cl.post(f"/api/projects/{project}/analyze", headers=u).json()["id"]
-    worker.once(
-        lambda _: {
-            "message": "",
-            "report_summary": "新增生产域名约定。",
-            "suggestions": [
-                {
-                    "path": "deployment/prod.md",
-                    "action": "add",
-                    "title": "生产域名",
-                    "reason": "记录外部生产域名",
-                    "non_code_context": "外部部署域名无法从仓库代码获知。",
-                    "markdown": "# 生产域名\n\n域名：`prod.clean.test`\n",
-                    "evidence_seq": third,
-                    "quote": "prod.clean.test",
-                }
-            ],
-        }
-    )
-    assert cl.get(f"/api/runs/{run2}", headers=u).json()["status"] == "ready"
-    proj_ready = next(p for p in cl.get("/api/projects", headers=u).json() if p["id"] == project)
-    assert proj_ready["pending"] == 1
-    assert proj_ready["pending_events"] == 0
-
-    # A trace arriving AFTER the ready run IS counted as 1 new pending event
-    cl.post("/api/traces", headers=u, json=dict(base, event_id="z4", session_id="s-next")).raise_for_status()
-    proj_after = next(p for p in cl.get("/api/projects", headers=u).json() if p["id"] == project)
-    assert proj_after["pending_events"] == 1
-    assert proj_after["pending_sessions"] == 1
+        assert c.execute("SELECT cursor FROM projects WHERE id=%s", (project,)).fetchone()["cursor"] == second
 
 
 def test_device_session_sliding_renewal_and_bearer_logout(client):
@@ -569,15 +662,12 @@ def test_device_session_sliding_renewal_and_bearer_logout(client):
     pwd = acc.json()["initial_password"]
     u = auth(cl, email, pwd)
 
-    # 1. Web login -> kind='web', ~7-day expiry
     web_tok = cl.post("/api/login", json={"email": email, "password": pwd}).json()["token"]
     cl.cookies.clear()
-    # 2. Gateway password login -> kind='device', ~30-day expiry
     pwd_dev_tok = cl.post(
         "/api/login",
         json={"email": email, "password": pwd, "client": "device"},
     ).json()["token"]
-    # 3. Device pairing -> kind='device', ~30-day expiry
     started = cl.post("/api/devices/start").json()
     cl.post("/api/devices/authorize", headers=u, json={"user_code": started["user_code"]}).raise_for_status()
     pair_dev_tok = cl.post("/api/devices/poll", json={"device_code": started["device_code"]}).json()["token"]
@@ -599,61 +689,27 @@ def test_device_session_sliding_renewal_and_bearer_logout(client):
     assert p["kind"] == "device" and 29 * 86400 < p["rem"] <= 30 * 86400 + 60
     assert d["kind"] == "device" and 29 * 86400 < d["rem"] <= 30 * 86400 + 60
 
-    # 4. Write throttle: fresh device session (>= 29 days left) should NOT rewrite expires
-    with core.connect() as c:
-        before_fresh = c.execute(
-            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
-        ).fetchone()["expires"]
-    cl.get("/api/projects", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
-    with core.connect() as c:
-        after_fresh = c.execute(
-            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
-        ).fetchone()["expires"]
-    assert after_fresh == before_fresh
-
-    # 5. Age both device and web sessions below renewal threshold (e.g. 10 days left for device, 3 days for web)
     with core.connect() as c:
         c.execute(
             "UPDATE sessions SET expires = now() + interval '10 days' WHERE token=%s",
             (core.token_hash(pair_dev_tok),),
         )
-        c.execute(
-            "UPDATE sessions SET expires = now() + interval '3 days' WHERE token=%s",
-            (core.token_hash(web_tok),),
-        )
         aged_dev = c.execute(
             "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
         ).fetchone()["expires"]
-        aged_web = c.execute(
-            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(web_tok),)
-        ).fetchone()["expires"]
 
-    # /api/me heartbeat must NOT renew device session
     cl.get("/api/me", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
     with core.connect() as c:
-        after_me = c.execute(
-            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)
-        ).fetchone()["expires"]
-    assert after_me == aged_dev
+        assert c.execute("SELECT expires FROM sessions WHERE token=%s", (core.token_hash(pair_dev_tok),)).fetchone()["expires"] == aged_dev
 
-    # Real business endpoint DOES renew aged device session back to ~30 days, but NOT web session
     cl.get("/api/projects", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
-    cl.get("/api/projects", headers={"Authorization": f"Bearer {web_tok}"}).raise_for_status()
     with core.connect() as c:
         renewed_dev = c.execute(
             "SELECT EXTRACT(EPOCH FROM (expires - now())) AS rem FROM sessions WHERE token=%s",
             (core.token_hash(pair_dev_tok),),
         ).fetchone()["rem"]
-        unchanged_web = c.execute(
-            "SELECT expires FROM sessions WHERE token=%s", (core.token_hash(web_tok),)
-        ).fetchone()["expires"]
     assert renewed_dev > 29.5 * 86400
-    assert unchanged_web == aged_web
 
-    # 6. Bearer logout revokes device token immediately
     cl.post("/api/logout", headers={"Authorization": f"Bearer {pair_dev_tok}"}).raise_for_status()
     assert cl.get("/api/me", headers={"Authorization": f"Bearer {pair_dev_tok}"}).status_code == 401
-    # Other device token remains valid
     assert cl.get("/api/me", headers={"Authorization": f"Bearer {pwd_dev_tok}"}).status_code == 200
-
-

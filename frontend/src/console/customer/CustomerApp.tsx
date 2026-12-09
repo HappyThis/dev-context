@@ -28,7 +28,6 @@ import { useToast } from "@/components/Toast";
 import { apiFetch } from "@/lib/api";
 import {
   ACCESS_LABELS,
-  formatBytes,
   formatCountdown,
   projectName,
   splitProjectName,
@@ -171,9 +170,9 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   }, []);
 
   const watchRun = useCallback(
-    (runId: string) => {
+    (runId: string, initialStage: "queued" | "applying" = "queued") => {
       closeStream();
-      setAnalysisProgress({ stage: "queued", startedAt: Date.now() });
+      setAnalysisProgress({ stage: initialStage, startedAt: Date.now() });
 
       const expectedProject = currentProjectRef.current;
       const source = new EventSource(`/api/runs/${runId}/stream`);
@@ -193,7 +192,7 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
           const payload = JSON.parse(event.data) as Record<string, unknown>;
           const type = String(payload.type || "");
           setAnalysisProgress((prev) => {
-            const base: AnalysisProgressState = prev ?? { stage: "queued", startedAt: Date.now() };
+            const base: AnalysisProgressState = prev ?? { stage: initialStage, startedAt: Date.now() };
             if (type === "stage.changed") {
               const stage = payload.stage as AnalysisProgressState["stage"];
               return {
@@ -229,11 +228,25 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
         try {
           const run = await apiFetch<AnalysisRun>(`/runs/${runId}`, "GET", undefined, "customer");
           if (currentProjectRef.current !== expectedProject) return;
+          if (run.status === "published") {
+            await loadProjects();
+            notify("知识已合稿并提交入库生效", "success");
+            setRefreshTick((t) => t + 1);
+            location.hash = `#project/${expectedProject}/report/${run.id}`;
+            return;
+          }
+          if (run.status === "apply_failed") {
+            await loadProjects();
+            notify("合稿入库失败，请查看原因并重试入库", "error");
+            setRefreshTick((t) => t + 1);
+            location.hash = `#project/${expectedProject}/report/${run.id}`;
+            return;
+          }
           if (run.status === "ready" || run.status === "approved") {
             await loadProjects();
             const count = run.suggestions?.length ?? 0;
             notify(
-              count > 0 ? `分析完成，生成 ${count} 条待审批建议` : "分析完成，未发现需要新增的仓库外知识",
+              count > 0 ? `分析完成，生成 ${count} 条待审批原子建议` : "分析完成，未发现需要新增的仓库外知识",
               "success",
             );
             setRefreshTick((t) => t + 1);
@@ -367,10 +380,10 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   }, [projects, projectFilter, onlyPending]);
 
   const knowledgePaths = useMemo(
-    () => [...new Set(["index.md", ...Object.keys(knowledge.files)])].sort(),
+    () => Object.keys(knowledge.files).sort(),
     [knowledge.files],
   );
-  const activeDocPath = !showReportTab && parts[3] ? decodeURIComponent(parts[3]) : "index.md";
+  const activeDocPath = !showReportTab && parts[3] ? decodeURIComponent(parts[3]) : "";
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
@@ -429,8 +442,6 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
   const activeNavKey = area === "project" || area === "device" ? "projects" : area;
   const pendingEvents = knowledge.pending_events ?? activeProject?.pending_events ?? 0;
   const pendingSessions = knowledge.pending_sessions ?? activeProject?.pending_sessions ?? 0;
-  const usedBytes = knowledge.bytes ?? activeProject?.knowledge_bytes ?? 0;
-  const limitBytes = knowledge.limit ?? activeProject?.knowledge_limit ?? 65536;
 
   return (
     <AppShell
@@ -611,7 +622,6 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
               {filteredProjects.map((item) => {
                 const { title, group } = splitProjectName(item.remote);
                 const isEnv = item.remote === "@environment";
-                const ratio = Math.min(100, Math.round((item.knowledge_bytes / item.knowledge_limit) * 100));
                 return (
                   <a
                     key={item.id}
@@ -646,6 +656,12 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                       <div className="flex flex-wrap items-center gap-1.5">
                         {isEnv && <Badge tone="neutral">全组织共享</Badge>}
                         {!isEnv && item.pending > 0 && <Badge tone="accent" dot>{item.pending} 条待审批</Badge>}
+                        {!isEnv && item.in_progress_run?.status === "applying" && (
+                          <Badge tone="warning" dot>入库中</Badge>
+                        )}
+                        {!isEnv && item.in_progress_run?.status === "apply_failed" && (
+                          <Badge tone="danger" dot>入库失败</Badge>
+                        )}
                         {!isEnv && item.can_approve && item.pending_events > 0 && (
                           <Badge tone="neutral">
                             {item.pending_sessions} 场会话 · {item.pending_events} 条待分析
@@ -659,18 +675,11 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                         {!item.can_approve && <Badge tone="neutral">{ACCESS_LABELS[item.access]}</Badge>}
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        <div className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--dc-wash)]">
-                          <div
-                            className={`h-full rounded-full ${
-                              ratio >= 95 ? "bg-rose-500" : ratio >= 80 ? "bg-amber-500" : "bg-[var(--dc-accent)]"
-                            }`}
-                            style={{ width: `${ratio}%` }}
-                          />
-                        </div>
-                        <span className="font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
-                          {formatBytes(item.knowledge_bytes)}
-                        </span>
+                      <div className="flex items-center gap-2 text-[11.5px] tabular-nums text-[var(--dc-muted)]">
+                        <span>{item.active_count ?? 0} 篇{isEnv ? "文档" : "常用"}</span>
+                        {!isEnv && (item.archive_count ?? 0) > 0 && (
+                          <span className="text-[var(--dc-faint)]">· {item.archive_count} 归档</span>
+                        )}
                       </div>
                     </div>
                   </a>
@@ -763,12 +772,21 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                       size="sm"
                       variant="primary"
                       title={
-                        pendingEvents === 0
-                          ? "当前已分析至最新轨迹，有新会话同步后可再次分析"
-                          : "基于最新增量轨迹发起分析"
+                        activeGrant
+                          ? "当前处于临时写入锁定中，释放授权后方可发起分析"
+                          : activeProject.in_progress_run
+                            ? "当前已有未完结的审批流程，完成后方可发起新一轮分析"
+                            : pendingEvents === 0
+                              ? "当前已分析至最新轨迹，有新会话同步后可再次分析"
+                              : "基于最新增量轨迹发起分析"
                       }
                       icon={<Play className="h-3 w-3" aria-hidden="true" />}
-                      disabled={pendingEvents === 0 || Boolean(analysisProgress)}
+                      disabled={
+                        pendingEvents === 0 ||
+                        Boolean(analysisProgress) ||
+                        Boolean(activeGrant) ||
+                        Boolean(activeProject.in_progress_run)
+                      }
                       loading={Boolean(analysisProgress)}
                       onClick={() => void triggerAnalyze()}
                     >
@@ -787,11 +805,11 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                   <ApprovalView
                     project={activeProject}
                     requestedRunId={parts[3] || null}
-                    currentFiles={knowledge.files}
                     onApproved={async () => {
                       await loadProjects();
                       setRefreshTick((t) => t + 1);
                     }}
+                    onWatchRun={watchRun}
                     onNotify={notify}
                   />
                 ) : (
@@ -812,11 +830,26 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                   paths={knowledgePaths}
                   activePath={activeDocPath}
                   files={knowledge.files}
+                  activeDocs={knowledge.active_docs}
+                  archiveDocs={knowledge.archive_docs}
+                  pinnedPaths={knowledge.pinned_paths}
+                  isGlobal={isEnvProject}
+                  canApprove={canApprove}
+                  writeLockedReason={
+                    activeGrant
+                      ? "当前处于临时写入锁定中，释放授权后方可操作"
+                      : activeProject.in_progress_run
+                        ? "当前存在进行中的审批流程，完成后方可操作"
+                        : null
+                  }
                   baseHash={`#project/${activeProject.id}/knowledge`}
                   articleId="knowledge-preview"
-                  bytes={usedBytes}
-                  limit={limitBytes}
                   projectId={activeProject.id}
+                  onMutated={async () => {
+                    await loadProjects();
+                    setRefreshTick((t) => t + 1);
+                  }}
+                  onNotify={notify}
                   headerActions={
                     canApprove ? (
                       activeGrant ? (
@@ -841,8 +874,14 @@ export function CustomerApp({ account, onLogout }: CustomerAppProps) {
                       ) : (
                         <button
                           type="button"
+                          disabled={Boolean(activeProject.in_progress_run)}
+                          title={
+                            activeProject.in_progress_run
+                              ? "当前存在进行中的审批流程，完成后方可申请临时写入"
+                              : "开启限时 Agent 整理授权"
+                          }
                           onClick={() => setGrantModalOpen(true)}
-                          className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--dc-muted)] transition-colors hover:border-[var(--dc-line-strong)] hover:text-[var(--dc-ink)] cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--dc-muted)] transition-colors hover:border-[var(--dc-line-strong)] hover:text-[var(--dc-ink)] disabled:opacity-50 cursor-pointer"
                         >
                           <KeyRound className="h-3 w-3" aria-hidden="true" />
                           <span>临时授权整理</span>

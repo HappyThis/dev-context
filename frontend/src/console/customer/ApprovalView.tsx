@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   FileDiff,
-  FileText,
+  GitCommitHorizontal,
   History,
+  Loader2,
+  Lock,
   Quote,
+  RefreshCw,
   Sparkles,
+  XCircle,
 } from "lucide-react";
 import { Badge } from "@/components/Badge";
 import { Button } from "@/components/Button";
@@ -16,36 +21,40 @@ import { friendlyCategoryLabel } from "@/components/FileTree";
 import { MarkdownView } from "@/components/MarkdownView";
 import { apiFetch } from "@/lib/api";
 import {
-  formatBytes,
+  CHANGE_ACTION_LABELS,
+  formatCountdown,
   formatDateTime,
   RUN_STATUS_LABELS,
-  utf8Bytes,
 } from "@/lib/format";
-import type { AnalysisRun, ProjectSummary, RunListItem, SuggestionAction } from "@/lib/types";
+import type {
+  AnalysisRun,
+  ProjectSummary,
+  RunCommitDiff,
+  RunListItem,
+  SuggestionAction,
+} from "@/lib/types";
 
 interface ApprovalViewProps {
   project: ProjectSummary;
   requestedRunId: string | null;
-  currentFiles: Record<string, string>;
   onApproved: () => Promise<void>;
+  onWatchRun: (runId: string, initialStage?: "queued" | "applying") => void;
   onNotify: (message: string, tone?: "info" | "success" | "error") => void;
 }
 
-const ACTION_SHORT_LABEL: Record<SuggestionAction, string> = {
-  add: "新增",
-  modify: "修改",
-  delete: "删除",
-};
-
 const ACTION_TONE: Record<SuggestionAction, "success" | "accent" | "danger"> = {
-  add: "success",
-  modify: "accent",
-  delete: "danger",
+  create: "success",
+  update: "accent",
+  deprecate: "danger",
 };
 
 const STATUS_TONE: Record<string, "success" | "accent" | "warning" | "danger" | "neutral"> = {
   ready: "accent",
+  applying: "warning",
+  published: "success",
+  apply_failed: "danger",
   approved: "success",
+  cancelled: "neutral",
   running: "warning",
   queued: "warning",
   failed: "danger",
@@ -55,7 +64,11 @@ const STATUS_TONE: Record<string, "success" | "accent" | "warning" | "danger" | 
 
 const STATUS_DOT: Record<string, string> = {
   ready: "bg-[var(--dc-accent)]",
+  applying: "bg-amber-500",
+  published: "bg-emerald-500",
+  apply_failed: "bg-rose-500",
   approved: "bg-emerald-500",
+  cancelled: "bg-[var(--dc-faint)]",
   running: "bg-amber-500",
   queued: "bg-amber-500",
   failed: "bg-rose-500",
@@ -65,15 +78,17 @@ const STATUS_DOT: Record<string, string> = {
 
 const STATUS_TEXT: Record<string, string> = {
   ready: "text-[var(--dc-accent)]",
+  applying: "text-[var(--dc-warning)]",
+  published: "text-[var(--dc-ok)]",
+  apply_failed: "text-[var(--dc-danger)]",
   approved: "text-[var(--dc-ok)]",
+  cancelled: "text-[var(--dc-faint)]",
   running: "text-[var(--dc-warning)]",
   queued: "text-[var(--dc-warning)]",
   failed: "text-[var(--dc-danger)]",
   incomplete: "text-[var(--dc-danger)]",
   superseded: "text-[var(--dc-faint)]",
 };
-
-type DetailTab = "preview" | "diff" | "evidence";
 
 function formatShortDate(value: string | number | null | undefined): string {
   const full = formatDateTime(value);
@@ -102,8 +117,8 @@ function renderInlineCode(text: string): ReactNode {
 export function ApprovalView({
   project,
   requestedRunId,
-  currentFiles,
   onApproved,
+  onWatchRun,
   onNotify,
 }: ApprovalViewProps) {
   const [runs, setRuns] = useState<RunListItem[]>([]);
@@ -116,9 +131,21 @@ export function ApprovalView({
 
   const [checkedSet, setCheckedSet] = useState<Set<number>>(() => new Set());
   const [expandedSet, setExpandedSet] = useState<Set<number>>(() => new Set());
-  const [detailTabs, setDetailTabs] = useState<Record<number, DetailTab>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [commitDiff, setCommitDiff] = useState<RunCommitDiff | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!project.active_grant) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [project.active_grant]);
 
   useEffect(() => {
     let cancelled = false;
@@ -141,13 +168,15 @@ export function ApprovalView({
     return () => {
       cancelled = true;
     };
-  }, [project.id, project.current_run, reloadTick, onNotify]);
+  }, [project.id, project.current_run, project.in_progress_run?.status, reloadTick, onNotify]);
 
   const targetRunId = requestedRunId || project.current_run || runs[0]?.id || null;
 
   useEffect(() => {
     let cancelled = false;
     setError("");
+    setDiffOpen(false);
+    setCommitDiff(null);
     if (!targetRunId) {
       setReport(null);
       setLoading(false);
@@ -178,9 +207,10 @@ export function ApprovalView({
             }
           }
           const autoExpand =
-            data.status === "ready" && (data.suggestions?.length ?? 0) === 1 ? new Set([0]) : new Set<number>();
+            data.status === "ready" && (data.suggestions?.length ?? 0) <= 3
+              ? new Set((data.suggestions || []).map((_, idx) => idx))
+              : new Set<number>();
           setExpandedSet(autoExpand);
-          setDetailTabs({});
         }
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : "加载审批报告失败");
@@ -191,11 +221,23 @@ export function ApprovalView({
     return () => {
       cancelled = true;
     };
-  }, [targetRunId, project.id, reloadTick]);
+  }, [targetRunId, project.id, project.in_progress_run?.status, reloadTick]);
+
+  // Poll while report is in `applying` state as a fallback in case SSE wasn't attached
+  useEffect(() => {
+    if (!report || report.status !== "applying") return;
+    const timer = window.setInterval(() => setReloadTick((t) => t + 1), 3000);
+    return () => window.clearInterval(timer);
+  }, [report?.id, report?.status]);
 
   const items = report?.suggestions ?? [];
+  const lockedByGrant = Boolean(project.active_grant);
   const canSubmit = Boolean(
-    project.can_approve && report && report.status === "ready" && report.id === project.current_run,
+    project.can_approve &&
+      !lockedByGrant &&
+      report &&
+      report.status === "ready" &&
+      report.id === project.current_run,
   );
 
   const acceptedCount = useMemo(
@@ -203,18 +245,6 @@ export function ApprovalView({
     [items, checkedSet],
   );
   const rejectedCount = items.length - acceptedCount;
-
-  const projectedBytes = useMemo(() => {
-    const simulated: Record<string, string> = { ...currentFiles };
-    items.forEach((item, idx) => {
-      if (!checkedSet.has(idx)) return;
-      if (item.action === "delete") delete simulated[item.path];
-      else simulated[item.path] = item.markdown;
-    });
-    return Object.values(simulated).reduce((sum, text) => sum + utf8Bytes(text), 0);
-  }, [currentFiles, items, checkedSet]);
-
-  const overCapacity = projectedBytes > project.knowledge_limit;
 
   function updateSelection(next: Set<number>) {
     setCheckedSet(next);
@@ -259,15 +289,78 @@ export function ApprovalView({
         item: index,
         approved: checkedSet.has(index),
       }));
-      await apiFetch(`/runs/${report.id}/approve`, "POST", { decisions }, "customer");
+      const res = await apiFetch<{ status: string }>(
+        `/runs/${report.id}/approve`,
+        "POST",
+        { decisions },
+        "customer",
+      );
       sessionStorage.removeItem(`review.${report.id}`);
-      onNotify("审批决定已提交并发布生效", "success");
+      if (res.status === "applying") {
+        onNotify("已提交审批，正在由应用 Agent 合稿同步入库…", "info");
+        onWatchRun(report.id, "applying");
+      } else {
+        onNotify("审批决定已提交（未采纳条目，已推进游标）", "success");
+      }
       await onApproved();
       setReloadTick((t) => t + 1);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "提交审批失败", "error");
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleRetryApply() {
+    if (!report || retrying || lockedByGrant) return;
+    setRetrying(true);
+    try {
+      await apiFetch(`/runs/${report.id}/retry-apply`, "POST", undefined, "customer");
+      onNotify("已重新启动合稿入库…", "info");
+      onWatchRun(report.id, "applying");
+      await onApproved();
+      setReloadTick((t) => t + 1);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "重试入库失败", "error");
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  async function handleCancelRun() {
+    if (!report || cancelling) return;
+    setCancelling(true);
+    try {
+      await apiFetch(`/runs/${report.id}/cancel`, "POST", undefined, "customer");
+      onNotify("已取消本次审批，知识库写锁已释放", "info");
+      await onApproved();
+      setReloadTick((t) => t + 1);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "取消审批失败", "error");
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  async function toggleCommitDiff() {
+    if (!report || report.status !== "published") return;
+    const next = !diffOpen;
+    setDiffOpen(next);
+    if (next && !commitDiff) {
+      setDiffLoading(true);
+      try {
+        const res = await apiFetch<RunCommitDiff>(
+          `/runs/${report.id}/diff`,
+          "GET",
+          undefined,
+          "customer",
+        );
+        setCommitDiff(res);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "加载 Git Commit Diff 失败", "error");
+      } finally {
+        setDiffLoading(false);
+      }
     }
   }
 
@@ -278,7 +371,7 @@ export function ApprovalView({
 
   return (
     <section className="grid min-h-[560px] grid-cols-1 overflow-hidden rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] shadow-[0_1px_4px_rgba(15,23,42,0.03)] md:grid-cols-[268px_minmax(0,1fr)]">
-      {/* 左栏：轻量分析记录列表（无厚重胶囊堆叠、单行摘要、精简时间） */}
+      {/* 左栏：分析记录列表 */}
       <aside className="flex flex-col border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/75 md:border-b-0 md:border-r">
         <div className="flex items-center justify-between px-3.5 py-3">
           <div className="flex items-center gap-1.5 text-[11.5px] font-semibold tracking-wide text-[var(--dc-muted)]">
@@ -352,7 +445,7 @@ export function ApprovalView({
                   </p>
                   {run.items > 0 && (
                     <div className="mt-1 text-[11px] text-[var(--dc-faint)] tabular-nums">
-                      {run.items} 条建议
+                      {run.items} 条原子建议
                     </div>
                   )}
                 </a>
@@ -366,12 +459,28 @@ export function ApprovalView({
         </nav>
       </aside>
 
-      {/* 右栏：极简克制的报告详情与审批区 */}
+      {/* 右栏：纯业务原子审批卡片 + 两阶段落盘状态 */}
       <div className="flex min-w-0 flex-col">
+        {project.active_grant && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center gap-2 border-b border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)]/80 px-6 py-2.5 text-[12.5px] text-[var(--dc-warning)]"
+          >
+            <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              当前处于临时写入锁定中（持有人 <span className="font-mono">{project.active_grant.account_email}</span> · 剩余{" "}
+              <span className="font-mono font-semibold tabular-nums">
+                {formatCountdown(project.active_grant.expires_at, nowMs)}
+              </span>
+              ），释放后方可发起分析或提交审批。
+            </span>
+          </div>
+        )}
+
         {loading ? (
           <div className="space-y-4 p-6">
             <div className="h-5 w-44 animate-pulse rounded bg-[var(--dc-wash)]" />
-            <div className="h-20 animate-pulse rounded-[11px] bg-[var(--dc-wash)]" />
+            <div className="h-24 animate-pulse rounded-[11px] bg-[var(--dc-wash)]" />
           </div>
         ) : error ? (
           <div className="p-6">
@@ -389,21 +498,24 @@ export function ApprovalView({
             </span>
             <p className="mt-3.5 text-[14px] font-semibold text-[var(--dc-ink)]">还没有分析记录</p>
             <p className="mt-1.5 max-w-[360px] text-[12.5px] leading-relaxed text-[var(--dc-muted)]">
-              本机 Codex 产生新的开发会话后，点击右上角「立即分析」即可提炼仓库外知识提案。
+              本机 Codex 产生新的开发会话后，点击右上角「立即分析」即可提炼原子业务审批清单。
             </p>
           </div>
         ) : (
           <>
-            {/* 精简报告顶栏：1 个状态标 + 1 行轻灰元信息，仅在 >1 条建议时显示展开全部 */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--dc-line-subtle)] px-6 py-3.5">
               <div className="flex flex-wrap items-center gap-2.5">
                 {isNoopReport ? (
                   <Badge tone="neutral" dot>
                     无需入库
                   </Badge>
-                ) : report.status === "approved" && items.length > 0 ? (
+                ) : report.status === "published" ? (
                   <Badge tone="success" dot>
-                    已采纳 {acceptedCount}/{items.length}
+                    已发布 · 采纳 {acceptedCount}/{items.length}
+                  </Badge>
+                ) : report.status === "approved" && items.length > 0 ? (
+                  <Badge tone="neutral" dot>
+                    已完结 · 采纳 {acceptedCount}/{items.length}
                   </Badge>
                 ) : (
                   <Badge tone={STATUS_TONE[report.status] || "neutral"} dot>
@@ -417,21 +529,154 @@ export function ApprovalView({
                   {formatDateTime(report.approved_at || report.created)}
                   {coveredCount > 0 ? ` · ${coveredCount} 条轨迹` : ""}
                 </span>
+                {report.status === "published" && report.published_head && (
+                  <span className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--dc-muted)]">
+                    <GitCommitHorizontal className="h-3 w-3" aria-hidden="true" />
+                    {report.published_head.slice(0, 7)}
+                  </span>
+                )}
               </div>
 
-              {items.length > 1 && report.status !== "superseded" && (
-                <button
-                  type="button"
-                  onClick={toggleExpandAll}
-                  className="text-[12px] font-medium text-[var(--dc-muted)] transition-colors hover:text-[var(--dc-ink)] cursor-pointer"
-                >
-                  {expandedSet.size === items.length ? "收起全部" : "展开全部"}
-                </button>
-              )}
+              <div className="flex items-center gap-3">
+                {report.status === "published" && report.published_head && (
+                  <button
+                    type="button"
+                    onClick={() => void toggleCommitDiff()}
+                    className={`inline-flex items-center gap-1 rounded-[7px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                      diffOpen
+                        ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]"
+                        : "border-[var(--dc-line)] bg-[var(--dc-surface)] text-[var(--dc-ink-secondary)] hover:text-[var(--dc-ink)]"
+                    }`}
+                  >
+                    <FileDiff className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{diffOpen ? "收起 Git Diff" : "查看入库 Git Diff"}</span>
+                  </button>
+                )}
+                {items.length > 1 && report.status !== "superseded" && (
+                  <button
+                    type="button"
+                    onClick={toggleExpandAll}
+                    className="text-[12px] font-medium text-[var(--dc-muted)] transition-colors hover:text-[var(--dc-ink)] cursor-pointer"
+                  >
+                    {expandedSet.size === items.length ? "收起全部" : "展开全部"}
+                  </button>
+                )}
+              </div>
             </div>
 
-            {/* 报告主体 */}
             <div className="flex-1 space-y-5 px-6 py-5">
+              {/* Stage 2 异步入库中提示 */}
+              {report.status === "applying" && (
+                <div
+                  role="status"
+                  className="flex items-center gap-3 rounded-[12px] border border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)]/75 px-4 py-3.5 text-[13px] text-[var(--dc-accent)]"
+                >
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+                  <div>
+                    <div className="font-semibold">正在同步入库（阶段 2 应用 Agent 合稿中）</div>
+                    <p className="mt-0.5 text-[12px] text-[var(--dc-ink-secondary)]">
+                      正在将已批准的 {acceptedCount} 条知识合稿落盘为 1 条 Git Commit，并通过 Frontmatter 与锁定校验…
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Stage 2 入库失败卡片（保留勾选决定，支持重试与取消） */}
+              {report.status === "apply_failed" && (
+                <div
+                  role="alert"
+                  className="space-y-3 rounded-[12px] border border-[var(--dc-danger-line)] bg-[var(--dc-danger-wash)] p-4"
+                >
+                  <div className="flex items-start gap-2.5 text-[13px] text-[var(--dc-danger)]">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold">合稿入库失败（你的审批勾选已完整保留）</div>
+                      <p className="mt-1 break-words text-[12.5px] leading-relaxed">
+                        {report.apply_error || "阶段 2 应用 Agent 未能通过落盘校验，请重试或取消本次审批。"}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pl-6">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={retrying}
+                      disabled={lockedByGrant || cancelling}
+                      icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => void handleRetryApply()}
+                    >
+                      重试入库
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={cancelling}
+                      disabled={retrying}
+                      icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => void handleCancelRun()}
+                    >
+                      取消本次审批
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* 入库成功后的应用摘要 & 可展开 Git Commit Diff */}
+              {report.status === "published" && report.apply_summary && (
+                <div className="rounded-[10px] border border-[var(--dc-ok-line)] bg-[var(--dc-ok-wash)]/65 px-4 py-3 text-[12.5px] text-[var(--dc-ok)]">
+                  <div className="flex items-center gap-2 font-medium">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>入库合稿摘要：{report.apply_summary}</span>
+                  </div>
+                </div>
+              )}
+
+              {diffOpen && (
+                <div className="dc-animate-in space-y-3 rounded-[12px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)]/65 p-4">
+                  <div className="flex items-center justify-between text-[12.5px] font-semibold text-[var(--dc-ink)]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <FileDiff className="h-4 w-4 text-[var(--dc-accent)]" aria-hidden="true" />
+                      本次入库 Git Commit Diff（{report.published_head?.slice(0, 7)}）
+                    </span>
+                  </div>
+                  {diffLoading ? (
+                    <div className="h-24 animate-pulse rounded-[9px] bg-[var(--dc-wash)]" />
+                  ) : commitDiff && commitDiff.files.length > 0 ? (
+                    <div className="space-y-3">
+                      {commitDiff.files.map((file) => (
+                        <div
+                          key={file.path}
+                          className="overflow-hidden rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface)]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] px-3.5 py-2 text-[12px]">
+                            <span className="font-mono text-[var(--dc-ink)]">{file.path}</span>
+                            <div className="flex items-center gap-1.5">
+                              {file.is_archive && <Badge tone="neutral">自动归档</Badge>}
+                              <Badge
+                                tone={
+                                  file.change === "added"
+                                    ? "success"
+                                    : file.change === "deleted"
+                                      ? "danger"
+                                      : "accent"
+                                }
+                              >
+                                {file.change === "added" ? "新增文件" : file.change === "deleted" ? "移除文件" : "更新文件"}
+                              </Badge>
+                            </div>
+                          </div>
+                          <div className="p-3">
+                            <DiffView before={file.before} after={file.after} />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[12.5px] text-[var(--dc-muted)]">本次提交无文件变更记录。</p>
+                  )}
+                </div>
+              )}
+
               {report.report_summary && (
                 <p className="max-w-[74ch] text-[13.5px] leading-[1.75] text-[var(--dc-ink-secondary)]">
                   {renderInlineCode(report.report_summary)}
@@ -443,95 +688,68 @@ export function ApprovalView({
                   role="status"
                   className="rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] px-4 py-3 text-[12.5px] text-[var(--dc-muted)]"
                 >
-                  此报告已因知识库更新或新一轮分析而失效，请在左侧查看最新记录。
+                  此报告已因知识库更新而失效，请在左侧查看最新记录。
+                </div>
+              ) : report.status === "cancelled" ? (
+                <div
+                  role="status"
+                  className="rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] px-4 py-3 text-[12.5px] text-[var(--dc-muted)]"
+                >
+                  本次审批已手动取消，未修改知识库。
                 </div>
               ) : isNoopReport ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/75 px-4 py-3 text-[12.5px] text-[var(--dc-muted)]">
-                  <span className="inline-flex items-center gap-2">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--dc-ok)]" aria-hidden="true" />
-                    <span>
-                      {canSubmit
-                        ? "本次未发现需入库的仓库外知识，确认后推进分析进度。"
-                        : "本次未发现需入库的仓库外知识，分析进度已自动更新。"}
-                    </span>
-                  </span>
-                  {canSubmit && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      loading={submitting}
-                      onClick={() => void handleSubmitDecision()}
-                    >
-                      确认已读
-                    </Button>
-                  )}
+                <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/75 px-4 py-3 text-[12.5px] text-[var(--dc-muted)]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--dc-ok)]" aria-hidden="true" />
+                  <span>本次分析未发现需入库的仓库外知识，分析进度已自动更新。</span>
                 </div>
-              ) : items.length > 0 ? (
-                <section aria-label="知识变更" className="space-y-3">
-                  {items.map((item, index) => {
-                    const checked = checkedSet.has(index);
-                    const expanded = expandedSet.has(index);
-                    const existingDoc = currentFiles[item.path];
-                    const hasDiff = item.action === "modify" && typeof existingDoc === "string";
-                    const defaultTab: DetailTab = hasDiff ? "diff" : "preview";
-                    const activeTab = detailTabs[index] ?? defaultTab;
-                    const category = item.path.split("/")[0];
-
+              ) : (
+                <div className="space-y-3">
+                  {items.map((item, idx) => {
+                    const checked = checkedSet.has(idx);
+                    const expanded = expandedSet.has(idx);
+                    const actionTone = ACTION_TONE[item.action] || "accent";
+                    const actionLabel = CHANGE_ACTION_LABELS[item.action] || item.action;
                     return (
-                      <article
-                        key={`${item.path}-${index}`}
-                        className={`overflow-hidden rounded-[12px] border transition-all duration-150 ${
-                          checked && canSubmit
-                            ? "border-[var(--dc-accent-line)] bg-[var(--dc-accent-wash)]/20"
-                            : "border-[var(--dc-line)] bg-[var(--dc-surface)] hover:border-[var(--dc-line-strong)]"
+                      <div
+                        key={`${report.id}-${idx}`}
+                        className={`overflow-hidden rounded-[12px] border transition-colors ${
+                          checked
+                            ? "border-[var(--dc-accent-line)] bg-[var(--dc-surface)]"
+                            : "border-[var(--dc-line)] bg-[var(--dc-surface)]"
                         }`}
                       >
-                        <div className="flex items-start gap-3 p-4">
+                        <div className="flex items-start gap-3 px-4 py-3.5">
                           {canSubmit && (
                             <input
-                              id={`choice-${index}`}
                               type="checkbox"
-                              aria-label={item.title}
                               checked={checked}
-                              onChange={() => toggleChoice(index)}
-                              className="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[var(--dc-accent)]"
+                              onChange={() => toggleChoice(idx)}
+                              aria-label={`采纳建议：${item.title}`}
+                              className="mt-1 h-4 w-4 shrink-0 accent-[var(--dc-accent)] cursor-pointer"
                             />
                           )}
 
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                                <Badge tone={ACTION_TONE[item.action]}>{ACTION_SHORT_LABEL[item.action]}</Badge>
-                                {canSubmit ? (
-                                  <label
-                                    htmlFor={`choice-${index}`}
-                                    className="cursor-pointer text-[14px] font-semibold tracking-[-0.01em] text-[var(--dc-ink)]"
-                                  >
-                                    {item.title}
-                                  </label>
-                                ) : (
-                                  <span className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--dc-ink)]">
-                                    {item.title}
-                                  </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Badge tone={actionTone}>{actionLabel}</Badge>
+                                <Badge tone="neutral">{friendlyCategoryLabel(item.category)}</Badge>
+                                {!canSubmit && report.decisions && (
+                                  <Badge tone={checked ? "success" : "neutral"}>
+                                    {checked ? "已通过" : "已拒绝"}
+                                  </Badge>
                                 )}
-                                {report.status === "approved" && (
-                                  <span
-                                    className={`text-[11.5px] font-medium ${
-                                      checked ? "text-[var(--dc-ok)]" : "text-[var(--dc-faint)]"
-                                    }`}
-                                  >
-                                    {checked ? "已采纳" : "未采纳"}
-                                  </span>
-                                )}
+                                <h3 className="text-[14px] font-semibold text-[var(--dc-ink)]">
+                                  {item.title}
+                                </h3>
                               </div>
 
                               <button
                                 type="button"
-                                aria-expanded={expanded}
-                                onClick={() => toggleExpand(index)}
-                                className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[12px] font-medium text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
+                                onClick={() => toggleExpand(idx)}
+                                className="inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[12px] font-medium text-[var(--dc-muted)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] cursor-pointer"
                               >
-                                <span>{expanded ? "收起" : "查看详情"}</span>
+                                <span>{expanded ? "收起详情" : "查看要点与证据"}</span>
                                 {expanded ? (
                                   <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
                                 ) : (
@@ -540,154 +758,104 @@ export function ApprovalView({
                               </button>
                             </div>
 
-                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--dc-muted)]">
-                              <span>{friendlyCategoryLabel(category)}</span>
-                              <span className="text-[var(--dc-line-strong)]">·</span>
-                              <span className="font-mono text-[var(--dc-faint)]">{item.path}</span>
-                            </div>
-
-                            <p className="mt-2 max-w-[74ch] text-[13px] leading-relaxed text-[var(--dc-ink-secondary)]">
-                              {renderInlineCode(item.reason)}
+                            <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--dc-ink-secondary)]">
+                              {renderInlineCode(item.summary || item.reason)}
                             </p>
-
-                            {expanded && (
-                              <div className="dc-animate-in mt-3.5 rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] p-3.5">
-                                <div className="mb-3 inline-flex flex-wrap items-center gap-1 rounded-[8px] border border-[var(--dc-line)] bg-[var(--dc-wash)] p-0.5">
-                                  {hasDiff && (
-                                    <button
-                                      type="button"
-                                      onClick={() => setDetailTabs((prev) => ({ ...prev, [index]: "diff" }))}
-                                      className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-all cursor-pointer ${
-                                        activeTab === "diff"
-                                          ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-                                          : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
-                                      }`}
-                                    >
-                                      <FileDiff className="h-3.5 w-3.5" aria-hidden="true" />
-                                      变更对比
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => setDetailTabs((prev) => ({ ...prev, [index]: "preview" }))}
-                                    className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-all cursor-pointer ${
-                                      activeTab === "preview"
-                                        ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-                                        : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
-                                    }`}
-                                  >
-                                    <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                                    {item.action === "delete" ? "待删除内容" : "正文预览"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setDetailTabs((prev) => ({ ...prev, [index]: "evidence" }))}
-                                    className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-all cursor-pointer ${
-                                      activeTab === "evidence"
-                                        ? "bg-[var(--dc-surface)] text-[var(--dc-ink)] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-                                        : "text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"
-                                    }`}
-                                  >
-                                    <Quote className="h-3.5 w-3.5" aria-hidden="true" />
-                                    依据与原话
-                                  </button>
-                                </div>
-
-                                {activeTab === "diff" && hasDiff ? (
-                                  <DiffView before={existingDoc} after={item.markdown} />
-                                ) : activeTab === "preview" ? (
-                                  <div className="rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-4">
-                                    {item.action === "delete" ? (
-                                      existingDoc ? (
-                                        <MarkdownView text={existingDoc} />
-                                      ) : (
-                                        <p className="text-[13px] text-[var(--dc-muted)]">
-                                          该文档已不在当前活跃知识库中。
-                                        </p>
-                                      )
-                                    ) : (
-                                      <MarkdownView text={item.markdown} />
-                                    )}
-                                  </div>
-                                ) : (
-                                  <div className="space-y-3">
-                                    {item.non_code_context && (
-                                      <div className="rounded-[9px] border border-[var(--dc-accent-line)]/70 bg-[var(--dc-accent-wash)]/50 p-3.5">
-                                        <div className="mb-1 flex items-center gap-1.5 text-[12px] font-semibold text-[var(--dc-accent)]">
-                                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                                          为什么无法从代码和本地运行获知
-                                        </div>
-                                        <p className="text-[13px] leading-relaxed text-[var(--dc-ink-secondary)]">
-                                          {item.non_code_context}
-                                        </p>
-                                      </div>
-                                    )}
-                                    <div className="rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface)] p-3.5">
-                                      <div className="mb-1.5 flex items-center justify-between text-[12px] text-[var(--dc-muted)]">
-                                        <span className="font-semibold text-[var(--dc-ink)]">会话原话</span>
-                                        <span className="font-mono text-[11.5px] tabular-nums">
-                                          事件 #{item.evidence_seq}
-                                        </span>
-                                      </div>
-                                      <div className="border-l-2 border-[var(--dc-accent)] pl-3">
-                                        <MarkdownView text={item.quote} className="text-[13px] leading-relaxed" />
-                                      </div>
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            )}
                           </div>
                         </div>
-                      </article>
+
+                        {expanded && (
+                          <div className="space-y-4 border-t border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/45 px-5 py-4">
+                            <div>
+                              <div className="mb-1.5 text-[11.5px] font-semibold uppercase tracking-wide text-[var(--dc-muted)]">
+                                知识要点
+                              </div>
+                              <div className="rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-4 py-3 text-[13px]">
+                                <MarkdownView text={item.content} />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                              <div className="rounded-[9px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface)] p-3">
+                                <div className="text-[11.5px] font-semibold text-[var(--dc-muted)]">
+                                  变更理由
+                                </div>
+                                <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--dc-ink-secondary)]">
+                                  {item.reason}
+                                </p>
+                              </div>
+                              {item.non_code_context && (
+                                <div className="rounded-[9px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface)] p-3">
+                                  <div className="text-[11.5px] font-semibold text-[var(--dc-muted)]">
+                                    为何仅靠代码无法获知
+                                  </div>
+                                  <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--dc-ink-secondary)]">
+                                    {item.non_code_context}
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="rounded-[9px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface)] p-3">
+                              <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-[var(--dc-muted)]">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Quote className="h-3.5 w-3.5 text-[var(--dc-accent)]" aria-hidden="true" />
+                                  原始会话引用证据
+                                </span>
+                                <span className="font-mono text-[11px] font-normal text-[var(--dc-faint)]">
+                                  证据 #{item.evidence_seq}
+                                </span>
+                              </div>
+                              <blockquote className="mt-2 whitespace-pre-wrap break-words border-l-2 border-[var(--dc-accent-line)] pl-3 font-mono text-[12px] leading-relaxed text-[var(--dc-ink-secondary)]">
+                                {item.quote}
+                              </blockquote>
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
-                </section>
-              ) : (
-                <div className="rounded-[10px] border border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] px-4 py-3 text-[13px] text-[var(--dc-muted)]">
-                  {RUN_STATUS_LABELS[report.status] || report.status}
                 </div>
               )}
             </div>
 
-            {/* 底部审批提交栏（仅存在待审变更条目时贴底显示） */}
+            {/* 底部固定操作栏（仅待审批状态显示，零 64KB 容量心智） */}
             {canSubmit && items.length > 0 && (
-              <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--dc-line)] bg-[var(--dc-surface)]/95 px-6 py-3 backdrop-blur-md">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span
-                    data-tally
-                    aria-live="polite"
-                    className="text-[13px] font-medium text-[var(--dc-ink-secondary)] tabular-nums"
-                  >
-                    {acceptedCount > 0
-                      ? `采纳 ${acceptedCount} 条 · 拒绝 ${rejectedCount} 条`
-                      : `未勾选采纳项（提交将拒绝全部 ${items.length} 条）`}
-                  </span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
-                      overCapacity
-                        ? "bg-[var(--dc-danger-wash)] font-semibold text-[var(--dc-danger)]"
-                        : "bg-[var(--dc-wash)] text-[var(--dc-muted)]"
-                    }`}
-                  >
-                    预计 {formatBytes(projectedBytes)} / {formatBytes(project.knowledge_limit)}
-                  </span>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/80 px-6 py-3.5">
+                <div className="flex items-center gap-3 text-[12.5px] text-[var(--dc-muted)]">
                   <button
                     type="button"
                     onClick={toggleAllChoices}
-                    className="rounded-[6px] px-2 py-0.5 text-[12px] font-medium text-[var(--dc-accent)] transition-colors hover:bg-[var(--dc-accent-wash)] cursor-pointer"
+                    className="font-medium text-[var(--dc-accent)] hover:underline cursor-pointer"
                   >
-                    {acceptedCount === items.length ? "清空" : "全选"}
+                    {acceptedCount === items.length ? "取消全选" : "全选通过"}
                   </button>
+                  <span className="tabular-nums">
+                    通过 <strong className="font-semibold text-[var(--dc-ink)]">{acceptedCount}</strong> 条 · 拒绝{" "}
+                    <strong className="font-semibold text-[var(--dc-ink)]">{rejectedCount}</strong> 条
+                  </span>
                 </div>
-                <Button
-                  variant={acceptedCount > 0 ? "primary" : "secondary"}
-                  loading={submitting}
-                  disabled={overCapacity}
-                  onClick={() => void handleSubmitDecision()}
-                >
-                  提交审批
-                </Button>
+
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={cancelling}
+                    disabled={submitting}
+                    onClick={() => void handleCancelRun()}
+                  >
+                    取消审批
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={submitting}
+                    disabled={cancelling}
+                    onClick={() => void handleSubmitDecision()}
+                  >
+                    {acceptedCount > 0 ? `确认通过并同步入库（${acceptedCount}）` : "全部拒绝并完结"}
+                  </Button>
+                </div>
               </div>
             )}
           </>

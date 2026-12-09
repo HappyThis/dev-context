@@ -7,11 +7,14 @@ from pathlib import PurePosixPath
 
 from .core import (
     KNOWLEDGE_CATEGORIES,
+    active_knowledge_bytes,
+    archive_docs,
+    build_manifest,
     connect,
+    extract_doc_meta,
     file_at,
     file_revision_details,
     files_at,
-    knowledge_bytes,
     knowledge_limit,
     revision_in_history,
     valid_path,
@@ -291,32 +294,38 @@ class Evidence:
                 try:
                     cid, chead = self.knowledge_scope(db, "company")
                     cdocs = files_at(cid, chead)
-                    for path, text in sorted(cdocs.items()):
-                        if PurePosixPath(path).name == "index.md":
-                            continue
-                        company_outline.append(
-                            {
-                                "path": path,
-                                "bytes": len(text.encode("utf-8")),
-                                "headings": markdown_headings(text),
-                            }
-                        )
-                    company_outline = company_outline[:15]
+                    company_outline = [
+                        {
+                            "path": item["path"],
+                            "name": item["name"],
+                            "description": item["description"],
+                        }
+                        for item in build_manifest(cdocs, is_global=True)[:20]
+                    ]
                 except (AccessRevoked, ValueError):
                     company_outline = []
 
         docs = self.documents
-        used_bytes = knowledge_bytes(docs)
+        used_bytes = active_knowledge_bytes(docs, is_global=False)
         limit_bytes = knowledge_limit()
         target_outline = [
             {
-                "path": path,
-                "bytes": len(text.encode("utf-8")),
-                "headings": markdown_headings(text),
+                "path": item["path"],
+                "name": item["name"],
+                "description": item["description"],
+                "category": item["category"],
+                "bytes": item["bytes"],
             }
-            for path, text in sorted(docs.items())
-            if PurePosixPath(path).name != "index.md"
+            for item in build_manifest(docs, is_global=False)
         ]
+        archive_outline = [
+            {
+                "path": path,
+                "name": extract_doc_meta(path, text)["name"],
+                "description": extract_doc_meta(path, text)["description"],
+            }
+            for path, text in sorted(archive_docs(docs).items())
+        ][:20]
         kind_counts = {row["kind"]: int(row["cnt"]) for row in kind_rows}
         total_events = sum(kind_counts.values())
 
@@ -339,7 +348,8 @@ class Evidence:
                 "kind_counts": kind_counts,
             },
             "knowledge_outline": {
-                "target": target_outline,
+                "target_active": target_outline,
+                "target_archive": archive_outline,
                 "company": company_outline,
             },
             "sessions": [],

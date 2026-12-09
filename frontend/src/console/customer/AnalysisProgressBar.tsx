@@ -3,7 +3,7 @@ import { Check, Loader2, Sparkles } from "lucide-react";
 import { formatElapsed } from "@/lib/format";
 
 export interface AnalysisProgressState {
-  stage: "queued" | "bootstrap" | "investigating" | "verifying";
+  stage: "queued" | "bootstrap" | "investigating" | "verifying" | "applying";
   sessions?: number;
   events?: number;
   checkedTotal?: number;
@@ -13,8 +13,8 @@ export interface AnalysisProgressState {
 
 const STEPS: { key: AnalysisProgressState["stage"]; label: string }[] = [
   { key: "bootstrap", label: "汇总新增会话" },
-  { key: "investigating", label: "查证轨迹与历史知识" },
-  { key: "verifying", label: "核验准入与容量" },
+  { key: "investigating", label: "查证轨迹与知识" },
+  { key: "verifying", label: "产出原子审批单" },
 ];
 
 const STAGE_ORDER: Record<AnalysisProgressState["stage"], number> = {
@@ -22,6 +22,7 @@ const STAGE_ORDER: Record<AnalysisProgressState["stage"], number> = {
   bootstrap: 1,
   investigating: 2,
   verifying: 3,
+  applying: 3,
 };
 
 export function AnalysisProgressBar({ state }: { state: AnalysisProgressState }) {
@@ -47,7 +48,7 @@ export function AnalysisProgressBar({ state }: { state: AnalysisProgressState })
           </span>
           <div>
             <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--dc-ink)]">
-              <span>正在分析新增开发轨迹</span>
+              <span>{state.stage === "applying" ? "正在合稿并同步入库" : "正在分析新增开发轨迹"}</span>
               {typeof state.sessions === "number" && (
                 <span className="rounded-full bg-[var(--dc-surface)] px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-[var(--dc-accent)] shadow-[0_0_0_1px_var(--dc-accent-line)]">
                   {state.sessions} 场会话 · {state.events ?? 0} 条事件
@@ -55,11 +56,13 @@ export function AnalysisProgressBar({ state }: { state: AnalysisProgressState })
               )}
             </div>
             <p className="mt-0.5 text-[12px] text-[var(--dc-muted)]">
-              {state.stage === "queued"
-                ? "任务已入队，等待分析 Worker 领取…"
-                : state.checkedTotal
-                  ? `已核查 ${state.checkedTotal} 条事件原文，正在对照知识基线筛选仓库外事实`
-                  : "正在读取第 0 层会话地图与知识大纲…"}
+              {state.stage === "applying"
+                ? "阶段 2 应用 Agent 正在合稿、校验 Frontmatter 并原子提交 Git Commit…"
+                : state.stage === "queued"
+                  ? "任务已入队，等待分析 Worker 领取…"
+                  : state.checkedTotal
+                    ? `已核查 ${state.checkedTotal} 条事件原文，正在提炼仓库外原子知识项`
+                    : "正在读取第 0 层会话地图与知识大纲…"}
             </p>
           </div>
         </div>

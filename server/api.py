@@ -15,26 +15,38 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from .core import (
+    ACTIVE_RUN_STATUSES,
     KNOWLEDGE_CATEGORIES,
-    KNOWLEDGE_DELETE_PREFIX,
     ROOT,
+    active_docs,
+    active_knowledge_bytes,
+    archive_docs,
+    build_manifest,
+    commit_diff_files,
     connect,
     coverage,
-    detect_secret,
+    extract_doc_meta,
     file_at,
     file_revision_details,
     files_at,
-    knowledge_bytes,
+    format_session_manifest,
+    from_archive_path,
+    is_archive_path,
+    is_global_remote,
     knowledge_limit,
     migrate_published_knowledge,
     normalize_remote,
     pending_trace_stats,
     publish,
     revision_in_history,
+    search_archive_docs,
+    to_archive_path,
     token_hash,
-    update_indexes,
     valid_knowledge_path,
     valid_path,
+    valid_project_active_path,
+    valid_project_archive_path,
+    validate_skill_markdown,
 )
 
 hasher = PasswordHasher()
@@ -497,6 +509,32 @@ def reviewers(org: UUID, id: UUID, body: Reviewers, u=Depends(admin)):
     return {"accounts": body.accounts}
 
 
+def active_approval_run(c, project_id):
+    return c.execute(
+        """SELECT id, status, created
+             FROM runs
+            WHERE project=%s AND kind='analysis' AND status = ANY(%s)
+            ORDER BY created DESC, id DESC
+            LIMIT 1""",
+        (project_id, list(ACTIVE_RUN_STATUSES)),
+    ).fetchone()
+
+
+def load_pinned_paths(c, project_id) -> set[str]:
+    rows = c.execute(
+        "SELECT path FROM knowledge_pins WHERE project=%s", (project_id,)
+    ).fetchall()
+    return {row["path"] for row in rows}
+
+
+def load_archive_meta(c, project_id) -> dict[str, dict]:
+    rows = c.execute(
+        "SELECT path, archived_at, reason FROM knowledge_archives WHERE project=%s",
+        (project_id,),
+    ).fetchall()
+    return {row["path"]: row for row in rows}
+
+
 @api.get("/api/orgs/{org}/libraries")
 def org_libraries(org: UUID, u=Depends(admin)):
     with connect() as c:
@@ -509,8 +547,12 @@ def org_libraries(org: UUID, u=Depends(admin)):
         ).fetchall()
     limit = knowledge_limit()
     for row in rows:
-        row["bytes"] = knowledge_bytes(files_at(row["id"], row["head"]))
-        row["limit"] = limit
+        is_global = is_global_remote(row["remote"])
+        docs = files_at(row["id"], row["head"])
+        row["bytes"] = active_knowledge_bytes(docs, is_global=is_global)
+        row["active_count"] = len(active_docs(docs, is_global=is_global))
+        row["archive_count"] = 0 if is_global else len(archive_docs(docs))
+        row["limit"] = None if is_global else limit
         row.pop("head", None)
     return rows
 
@@ -519,13 +561,20 @@ def org_libraries(org: UUID, u=Depends(admin)):
 def admin_knowledge(org: UUID, id: UUID, u=Depends(admin)):
     with connect() as c:
         project = scoped(c, id, org)
+        is_global = is_global_remote(project["remote"])
+        pinned = set() if is_global else load_pinned_paths(c, id)
+        arch_meta = {} if is_global else load_archive_meta(c, id)
     files = files_at(id, project["head"])
     return {
         "remote": project["remote"],
+        "is_global": is_global,
         "head": project["head"],
         "files": files,
-        "bytes": knowledge_bytes(files),
-        "limit": knowledge_limit(),
+        "active_docs": build_manifest(files, is_global=is_global, pinned=pinned),
+        "archive_docs": [] if is_global else search_archive_docs(files, arch_meta, limit=50),
+        "bytes": active_knowledge_bytes(files, is_global=is_global),
+        "limit": None if is_global else knowledge_limit(),
+        "categories": list(KNOWLEDGE_CATEGORIES),
     }
 
 
@@ -539,7 +588,7 @@ def projects(u=Depends(customer)):
                       (assignment.role IS NOT DISTINCT FROM 'approve') AS can_approve,
                       (SELECT id FROM runs
                         WHERE assignment.role='approve' AND project=p.id AND kind='analysis'
-                          AND status IN ('running','queued')
+                          AND status IN ('running','queued','applying')
                         ORDER BY created DESC LIMIT 1) AS active_run,
                       CASE WHEN r.status='ready' AND assignment.role='approve'
                            THEN COALESCE(jsonb_array_length(r.suggestions), 0) ELSE 0 END AS pending
@@ -553,9 +602,17 @@ def projects(u=Depends(customer)):
         limit = knowledge_limit()
         result = []
         for row in rows:
-            stats = pending_trace_stats(c, row) if row["can_approve"] else {"events": 0, "sessions": 0}
+            is_global = is_global_remote(row["remote"])
+            stats = (
+                pending_trace_stats(c, row)
+                if (row["can_approve"] and not is_global)
+                else {"events": 0, "sessions": 0}
+            )
             grant = active_write_grant(c, row["id"], None if row["can_approve"] else u["id"])
+            in_progress = active_approval_run(c, row["id"]) if not is_global else None
             files = files_at(row["id"], row["head"])
+            active_count = len(active_docs(files, is_global=is_global))
+            archive_count = 0 if is_global else len(archive_docs(files))
             result.append(
                 {
                     "id": row["id"],
@@ -565,11 +622,18 @@ def projects(u=Depends(customer)):
                     "head": row["head"],
                     "can_approve": row["can_approve"],
                     "active_run": row["active_run"],
-                    "pending": row["pending"],
+                    "in_progress_run": (
+                        {"id": in_progress["id"], "status": in_progress["status"]}
+                        if in_progress
+                        else None
+                    ),
+                    "pending": 0 if is_global else row["pending"],
                     "pending_events": stats["events"],
                     "pending_sessions": stats["sessions"],
-                    "knowledge_bytes": knowledge_bytes(files),
-                    "knowledge_limit": limit,
+                    "active_count": active_count,
+                    "archive_count": archive_count,
+                    "knowledge_bytes": active_knowledge_bytes(files, is_global=is_global),
+                    "knowledge_limit": None if is_global else limit,
                     "active_grant": grant,
                 }
             )
@@ -584,18 +648,172 @@ def knowledge(id: UUID, u=Depends(customer)):
         if ACCESS_LEVEL[role] < ACCESS_LEVEL["read"]:
             raise HTTPException(403, ACCESS_MESSAGE["read"])
         can_approve = role == "approve"
-        stats = pending_trace_stats(c, p) if can_approve else {"events": 0, "sessions": 0}
+        is_global = is_global_remote(p["remote"])
+        stats = (
+            pending_trace_stats(c, p)
+            if (can_approve and not is_global)
+            else {"events": 0, "sessions": 0}
+        )
         grant = active_write_grant(c, id, None if can_approve else u["id"])
+        in_progress = active_approval_run(c, id) if not is_global else None
+        pinned = set() if is_global else load_pinned_paths(c, id)
+        arch_meta = {} if is_global else load_archive_meta(c, id)
     files = files_at(id, p["head"])
     return {
         "head": p["head"],
+        "is_global": is_global,
         "files": files,
-        "bytes": knowledge_bytes(files),
-        "limit": knowledge_limit(),
+        "active_docs": build_manifest(files, is_global=is_global, pinned=pinned),
+        "archive_docs": [] if is_global else search_archive_docs(files, arch_meta, limit=50),
+        "pinned_paths": sorted(pinned),
+        "bytes": active_knowledge_bytes(files, is_global=is_global),
+        "limit": None if is_global else knowledge_limit(),
         "categories": list(KNOWLEDGE_CATEGORIES),
         "pending_events": stats["events"],
         "pending_sessions": stats["sessions"],
         "active_grant": grant,
+        "in_progress_run": (
+            {"id": in_progress["id"], "status": in_progress["status"]}
+            if in_progress
+            else None
+        ),
+    }
+
+
+class PinRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=350)
+    pinned: StrictBool
+
+
+@api.put("/api/projects/{id}/pins")
+def toggle_pin(id: UUID, body: PinRequest, u=Depends(customer)):
+    with connect() as c:
+        p = scoped(c, id, u["org"], True)
+        require_access(c, id, u["id"], "approve")
+        if is_global_remote(p["remote"]):
+            raise HTTPException(400, "全局知识库不支持锁定常驻")
+        if not valid_project_active_path(body.path):
+            raise HTTPException(422, "仅支持对项目常用区文档设置锁定常驻")
+        docs = files_at(id, p["head"])
+        if body.path not in docs:
+            raise HTTPException(404, "文档不存在")
+        if body.pinned:
+            c.execute(
+                """INSERT INTO knowledge_pins(project, path, pinned_by)
+                   VALUES(%s, %s, %s)
+                   ON CONFLICT(project, path) DO UPDATE
+                     SET pinned_by=excluded.pinned_by, pinned_at=now()""",
+                (id, body.path, u["id"]),
+            )
+        else:
+            c.execute(
+                "DELETE FROM knowledge_pins WHERE project=%s AND path=%s",
+                (id, body.path),
+            )
+        pinned_paths = sorted(load_pinned_paths(c, id))
+    return {"path": body.path, "pinned": body.pinned, "pinned_paths": pinned_paths}
+
+
+class ArchiveActionRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=350)
+    reason: str = Field(default="人工归档", max_length=300)
+
+
+@api.post("/api/projects/{id}/archive")
+def manual_archive(id: UUID, body: ArchiveActionRequest, u=Depends(customer)):
+    with connect() as c:
+        p = scoped(c, id, u["org"], True)
+        require_access(c, id, u["id"], "approve")
+        if is_global_remote(p["remote"]):
+            raise HTTPException(400, "全局知识库无归档区")
+        if active_write_grant(c, id):
+            raise HTTPException(409, "知识库当前处于临时写入授权锁定中，释放后方可手动归档")
+        if active_approval_run(c, id):
+            raise HTTPException(409, "当前存在进行中的审批流程，完成后方可手动归档")
+        if not valid_project_active_path(body.path):
+            raise HTTPException(422, "无效的常用区文档路径")
+        docs = files_at(id, p["head"])
+        if body.path not in docs:
+            raise HTTPException(404, "文档不存在")
+        arch_path = to_archive_path(body.path)
+        reason = (body.reason or "").strip() or "人工归档"
+        changes = {body.path: None, arch_path: docs[body.path]}
+        head = publish(id, p["head"], changes, f"Archive {body.path} by {u['email']}: {reason}")
+        c.execute("DELETE FROM knowledge_pins WHERE project=%s AND path=%s", (id, body.path))
+        c.execute(
+            """INSERT INTO knowledge_archives(project, path, archived_by, reason)
+               VALUES(%s, %s, %s, %s)
+               ON CONFLICT(project, path) DO UPDATE
+                 SET archived_at=now(), archived_by=excluded.archived_by, reason=excluded.reason""",
+            (id, arch_path, u["id"], reason),
+        )
+        c.execute(
+            "UPDATE projects SET head=%s,generation=generation+1 WHERE id=%s",
+            (head, id),
+        )
+    return {"head": head, "path": body.path, "archive_path": arch_path}
+
+
+class RestoreActionRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=350)
+
+
+@api.post("/api/projects/{id}/restore")
+def manual_restore(id: UUID, body: RestoreActionRequest, u=Depends(customer)):
+    with connect() as c:
+        p = scoped(c, id, u["org"], True)
+        require_access(c, id, u["id"], "approve")
+        if is_global_remote(p["remote"]):
+            raise HTTPException(400, "全局知识库无归档区")
+        if active_write_grant(c, id):
+            raise HTTPException(409, "知识库当前处于临时写入授权锁定中，释放后方可恢复归档")
+        if active_approval_run(c, id):
+            raise HTTPException(409, "当前存在进行中的审批流程，完成后方可恢复归档")
+        arch_path = body.path if is_archive_path(body.path) else to_archive_path(body.path)
+        if not valid_project_archive_path(arch_path):
+            raise HTTPException(422, "无效的归档文档路径")
+        active_path = from_archive_path(arch_path)
+        docs = files_at(id, p["head"])
+        if arch_path not in docs:
+            raise HTTPException(404, "归档文档不存在")
+        merged = dict(docs)
+        merged.pop(arch_path, None)
+        merged[active_path] = docs[arch_path]
+        if active_knowledge_bytes(merged, is_global=False) > knowledge_limit():
+            raise HTTPException(
+                409,
+                "常用区已达精炼上限，请先将其他低频文档归档或使用临时授权整理后再恢复",
+            )
+        changes = {arch_path: None, active_path: docs[arch_path]}
+        head = publish(id, p["head"], changes, f"Restore {active_path} by {u['email']}")
+        c.execute("DELETE FROM knowledge_archives WHERE project=%s AND path=%s", (id, arch_path))
+        c.execute(
+            "UPDATE projects SET head=%s,generation=generation+1 WHERE id=%s",
+            (head, id),
+        )
+    return {"head": head, "path": active_path, "archive_path": arch_path}
+
+
+@api.get("/api/projects/{id}/archive/search")
+def project_archive_search(
+    id: UUID,
+    q: str = "",
+    category: str | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
+    u=Depends(customer),
+):
+    with connect() as c:
+        p = scoped(c, id, u["org"])
+        require_access(c, id, u["id"], "read")
+        if is_global_remote(p["remote"]):
+            raise HTTPException(400, "全局知识库无归档区")
+        arch_meta = load_archive_meta(c, id)
+    if category and category not in KNOWLEDGE_CATEGORIES:
+        raise HTTPException(422, f"无效的分类：{category}")
+    docs = files_at(id, p["head"])
+    return {
+        "repository": p["remote"],
+        "results": search_archive_docs(docs, arch_meta, query=q, category=category, limit=limit),
     }
 
 
@@ -624,70 +842,129 @@ def knowledge_history(
     }
 
 
-@api.get("/api/search")
-def search(repository: str, q: str = "", u=Depends(customer)):
+def _resolve_repo_param(repository: str | None, project: str | None) -> str:
+    raw = (repository or project or "").strip()
+    if not raw:
+        raise HTTPException(422, "缺少知识库标识（project 或 repository）")
+    if is_global_remote(raw):
+        return raw
     try:
-        remote = repository if repository == "@environment" else normalize_remote(repository)
+        return normalize_remote(raw)
     except ValueError as e:
         raise HTTPException(422, str(e))
-    with connect() as c:
-        p = c.execute(
-            "SELECT * FROM projects WHERE org=%s AND remote=%s", (u["org"], remote)
-        ).fetchone()
-        if p:
-            require_access(c, p["id"], u["id"], "read")
-    if not p:
-        return []
-    terms = [t for t in q.casefold().split() if t]
-    docs = files_at(p["id"], p["head"])
-    results = []
-    for k, v in sorted(docs.items()):
-        haystack = (k + "\n" + v).casefold()
-        if all(term in haystack for term in terms):
-            results.append({"path": k, "text": v, "version": p["head"]})
-    return results
 
 
-@api.get("/api/knowledge/files")
-def gateway_knowledge_files(repository: str, path: str | None = None, u=Depends(customer)):
-    try:
-        remote = repository if repository == "@environment" else normalize_remote(repository)
-    except ValueError as e:
-        raise HTTPException(422, str(e))
+@api.get("/api/knowledge/manifest")
+def gateway_knowledge_manifest(
+    repository: str | None = None,
+    project: str | None = None,
+    u=Depends(customer),
+):
+    """Uniform SessionStart manifest for both project libraries and @environment (active docs only)."""
+    remote = _resolve_repo_param(repository, project)
     with connect() as c:
         p = c.execute(
             "SELECT * FROM projects WHERE org=%s AND remote=%s", (u["org"], remote)
         ).fetchone()
         if not p:
-            raise HTTPException(404, "项目不存在")
+            return {"repository": remote, "head": "", "items": [], "formatted": ""}
         require_access(c, p["id"], u["id"], "read")
-        grant = active_write_grant(c, p["id"], u["id"])
-    files = files_at(p["id"], p["head"])
-    used = knowledge_bytes(files)
-    limit = knowledge_limit()
-    if path is not None:
-        if not valid_path(path):
-            raise HTTPException(422, "无效的文档路径")
-        if path not in files:
-            raise HTTPException(404, "文档不存在")
-        return {
-            "repository": p["remote"],
-            "head": p["head"],
-            "path": path,
-            "markdown": files[path],
-            "bytes": used,
-            "limit": limit,
-            "categories": list(KNOWLEDGE_CATEGORIES),
-            "write_grant": grant,
-        }
+    is_global = is_global_remote(p["remote"])
+    docs = files_at(p["id"], p["head"])
+    items = [
+        {"path": item["path"], "name": item["name"], "description": item["description"]}
+        for item in build_manifest(docs, is_global=is_global)
+    ]
     return {
         "repository": p["remote"],
         "head": p["head"],
-        "files": {k: len(v.encode("utf-8")) for k, v in sorted(files.items())},
-        "bytes": used,
-        "limit": limit,
-        "categories": list(KNOWLEDGE_CATEGORIES),
-        "write_grant": grant,
+        "items": items,
+        "formatted": format_session_manifest(items),
+    }
+
+
+@api.get("/api/knowledge/files")
+def gateway_knowledge_files(
+    repository: str | None = None,
+    project: str | None = None,
+    path: str | None = None,
+    u=Depends(customer),
+):
+    """Pure read endpoint for MCP read_knowledge (NO write_grant field)."""
+    remote = _resolve_repo_param(repository, project)
+    with connect() as c:
+        p = c.execute(
+            "SELECT * FROM projects WHERE org=%s AND remote=%s", (u["org"], remote)
+        ).fetchone()
+        if not p:
+            raise HTTPException(404, "知识库不存在")
+        require_access(c, p["id"], u["id"], "read")
+    is_global = is_global_remote(p["remote"])
+    files = files_at(p["id"], p["head"])
+    if path is not None:
+        if not valid_path(path):
+            raise HTTPException(422, "无效的文档路径")
+        if is_global and is_archive_path(path):
+            raise HTTPException(400, "全局知识库无归档区")
+        if path not in files:
+            raise HTTPException(404, "文档不存在")
+        meta = extract_doc_meta(path, files[path])
+        return {
+            "project": p["remote"],
+            "head": p["head"],
+            "path": path,
+            "name": meta["name"],
+            "description": meta["description"],
+            "archived": is_archive_path(path),
+            "markdown": files[path],
+        }
+    items = [
+        {
+            "path": item["path"],
+            "name": item["name"],
+            "description": item["description"],
+            "category": item["category"],
+        }
+        for item in build_manifest(files, is_global=is_global)
+    ]
+    return {
+        "project": p["remote"],
+        "head": p["head"],
+        "items": items,
+    }
+
+
+@api.get("/api/knowledge/archive/search")
+def gateway_archive_search(
+    repository: str | None = None,
+    project: str | None = None,
+    q: str = "",
+    query: str = "",
+    category: str | None = None,
+    limit: int = Query(default=10, ge=1, le=50),
+    u=Depends(customer),
+):
+    """MCP search_archive endpoint: structured search over project archive/ cold zone only."""
+    remote = _resolve_repo_param(repository, project)
+    if is_global_remote(remote):
+        raise HTTPException(400, "全局知识库无归档区")
+    if category and category not in KNOWLEDGE_CATEGORIES:
+        raise HTTPException(422, f"无效的分类：{category}，仅支持 {' / '.join(KNOWLEDGE_CATEGORIES)}")
+    with connect() as c:
+        p = c.execute(
+            "SELECT * FROM projects WHERE org=%s AND remote=%s", (u["org"], remote)
+        ).fetchone()
+        if not p:
+            raise HTTPException(404, "项目知识库不存在")
+        require_access(c, p["id"], u["id"], "read")
+        arch_meta = load_archive_meta(c, p["id"])
+    docs = files_at(p["id"], p["head"])
+    effective_query = (query or q or "").strip()
+    return {
+        "project": p["remote"],
+        "results": search_archive_docs(
+            docs, arch_meta, query=effective_query, category=category, limit=limit
+        ),
     }
 
 
@@ -703,6 +980,7 @@ def get_write_grant(id: UUID, u=Depends(customer)):
         p = scoped(c, id, u["org"])
         require_access(c, id, u["id"], "approve")
         grant = active_write_grant(c, id)
+        in_progress = active_approval_run(c, id) if not is_global_remote(p["remote"]) else None
         members = c.execute(
             """SELECT a.id, a.email, coalesce(r.role, 'read') AS access
                FROM accounts a
@@ -711,7 +989,13 @@ def get_write_grant(id: UUID, u=Depends(customer)):
                ORDER BY (a.id=%s) DESC, a.email""",
             (id, p["org"], u["id"]),
         ).fetchall()
-    return {"active_grant": grant, "members": members}
+    return {
+        "active_grant": grant,
+        "in_progress_run": (
+            {"id": in_progress["id"], "status": in_progress["status"]} if in_progress else None
+        ),
+        "members": members,
+    }
 
 
 @api.post("/api/projects/{id}/write-grant", status_code=201)
@@ -720,6 +1004,16 @@ def create_write_grant(id: UUID, body: TemporaryWriteGrantRequest, u=Depends(cus
     with connect() as c:
         p = scoped(c, id, u["org"], True)
         require_access(c, id, u["id"], "approve")
+        if not is_global_remote(p["remote"]) and active_approval_run(c, id):
+            raise HTTPException(
+                409,
+                "当前存在进行中的审批流程，完成后方可申请临时写入授权",
+            )
+        if active_write_grant(c, id):
+            raise HTTPException(
+                409,
+                "当前已有生效中的临时写入授权，请先撤销后再重新申请",
+            )
         member = c.execute(
             """SELECT a.id, a.email, a.enabled, coalesce(r.role, 'read') AS access
                FROM accounts a
@@ -729,11 +1023,6 @@ def create_write_grant(id: UUID, body: TemporaryWriteGrantRequest, u=Depends(cus
         ).fetchone()
         if not member or not member["enabled"] or member["access"] == "none":
             raise HTTPException(422, "只能向本组织已启用且有访问权限的成员授予临时整理权限")
-        # Ensure at most one active temporary write grant per knowledge base.
-        c.execute(
-            "UPDATE knowledge_write_grants SET revoked_at=now() WHERE project=%s AND revoked_at IS NULL",
-            (id,),
-        )
         grant_id = uuid4()
         c.execute(
             """INSERT INTO knowledge_write_grants(id, project, account, granted_by, note, expires_at)
@@ -757,76 +1046,172 @@ def revoke_write_grant(id: UUID, u=Depends(customer)):
 
 
 class KnowledgeWrite(BaseModel):
-    repository: str = Field(min_length=1, max_length=350)
-    action: Literal["write", "delete"]
+    project: str | None = Field(default=None, min_length=1, max_length=350)
+    repository: str | None = Field(default=None, min_length=1, max_length=350)
+    action: Literal["write", "delete", "archive", "restore"]
     path: str = Field(min_length=1, max_length=350)
-    markdown: str | None = Field(default=None, max_length=65536)
+    markdown: str | None = Field(default=None, max_length=262144)
+    reason: str = Field(default="", max_length=300)
     baseline: str | None = None
 
 
 @api.post("/api/knowledge/write")
 def write_knowledge(body: KnowledgeWrite, u=Depends(customer)):
-    try:
-        remote = (
-            body.repository
-            if body.repository == "@environment"
-            else normalize_remote(body.repository)
-        )
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    if not valid_knowledge_path(body.path):
-        raise HTTPException(
-            422,
-            f"路径必须位于固定分类下的一级 Markdown 文件（{' / '.join(KNOWLEDGE_CATEGORIES)}），例如 deployment/prod.md",
-        )
+    remote = _resolve_repo_param(body.repository, body.project)
+    is_global = is_global_remote(remote)
+
+    if is_global and body.action in ("archive", "restore"):
+        raise HTTPException(400, "全局知识库不支持归档或恢复操作")
+
     if body.action == "write":
+        if not valid_knowledge_path(body.path, is_global=is_global, allow_archive=False):
+            if is_global:
+                raise HTTPException(
+                    422,
+                    "全局知识库路径每段目录名与文件名均须为小写英文 slug 且以 .md 结尾，禁止中文与特殊字符",
+                )
+            raise HTTPException(
+                422,
+                f"项目知识库路径必须位于 4 大固定分类下的一级英文 Markdown 文件（{' / '.join(KNOWLEDGE_CATEGORIES)}），例如 runtime/deploy-ops.md",
+            )
         if not body.markdown or not body.markdown.strip():
             raise HTTPException(422, "写入知识需要非空 Markdown 正文")
-        secret_err = detect_secret(body.markdown)
-        if secret_err:
-            raise HTTPException(422, secret_err)
+        try:
+            validate_skill_markdown(body.markdown)
+        except ValueError as err:
+            raise HTTPException(422, str(err))
+    elif body.action == "delete":
+        if not valid_knowledge_path(body.path, is_global=is_global, allow_archive=not is_global):
+            raise HTTPException(422, "无效的知识文档路径")
+    elif body.action == "archive":
+        if not valid_project_active_path(body.path):
+            raise HTTPException(422, "归档路径必须为项目常用区有效路径，例如 runtime/old-ops.md")
+    elif body.action == "restore":
+        arch_candidate = body.path if is_archive_path(body.path) else to_archive_path(body.path)
+        if not valid_project_archive_path(arch_candidate):
+            raise HTTPException(422, "恢复路径必须为有效的归档路径，例如 archive/runtime/old-ops.md")
+
     with connect() as c:
         p = c.execute(
             "SELECT * FROM projects WHERE org=%s AND remote=%s FOR UPDATE",
             (u["org"], remote),
         ).fetchone()
         if not p:
-            raise HTTPException(404, "项目不存在")
+            raise HTTPException(404, "知识库不存在")
         require_access(c, p["id"], u["id"], "read")
         grant = active_write_grant(c, p["id"], u["id"])
         if not grant:
-            raise HTTPException(403, "当前没有有效的临时整理授权，请先由知识准入人在工作台开启临时授权")
+            raise HTTPException(
+                403,
+                f"当前没有有效的临时写入授权。请前往工作台该知识库页面（/user/#project/{p['id']}/knowledge），"
+                f"由审批人开启「临时授权整理」后再重试写入。",
+            )
         if body.baseline is not None and body.baseline != p["head"]:
             raise HTTPException(409, "知识版本已更新，请重新读取最新版本后再修改")
+
         docs = files_at(p["id"], p["head"])
-        if body.action == "delete" and body.path not in docs:
-            raise HTTPException(404, "要删除的知识文档不存在")
-        changes = {body.path: None if body.action == "delete" else body.markdown}
-        changes = update_indexes(p["remote"], docs, changes)
-        merged = {k: v for k, v in (docs | changes).items() if v is not None}
-        enforce_capacity(merged)
+        pinned = set() if is_global else load_pinned_paths(c, p["id"])
+        changes: dict[str, str | None] = {}
+        archive_insert: tuple[str, str] | None = None
+        archive_delete: str | None = None
+        unpin_path: str | None = None
+
+        if body.action == "write":
+            changes[body.path] = body.markdown
+        elif body.action == "delete":
+            if body.path not in docs:
+                raise HTTPException(404, "要删除的知识文档不存在")
+            changes[body.path] = None
+            if is_archive_path(body.path):
+                archive_delete = body.path
+            else:
+                unpin_path = body.path
+        elif body.action == "archive":
+            if body.path not in docs:
+                raise HTTPException(404, "要归档的常用区文档不存在")
+            arch_path = to_archive_path(body.path)
+            reason = (body.reason or "").strip() or f"通过临时授权归档（{u['email']}）"
+            changes[body.path] = None
+            changes[arch_path] = docs[body.path]
+            archive_insert = (arch_path, reason)
+            unpin_path = body.path
+        elif body.action == "restore":
+            arch_path = body.path if is_archive_path(body.path) else to_archive_path(body.path)
+            active_path = from_archive_path(arch_path)
+            if arch_path not in docs:
+                raise HTTPException(404, "要恢复的归档文档不存在")
+            changes[arch_path] = None
+            changes[active_path] = docs[arch_path]
+            archive_delete = arch_path
+
+        merged = dict(docs)
+        for k, v in changes.items():
+            if v is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+
+        limit = knowledge_limit()
+        used = active_knowledge_bytes(merged, is_global=is_global)
+        if not is_global and used > limit:
+            current_files = [
+                {
+                    "path": path,
+                    "bytes": len(text.encode("utf-8")),
+                    "pinned": path in pinned,
+                }
+                for path, text in sorted(active_docs(docs, is_global=False).items())
+            ]
+            raise HTTPException(
+                409,
+                detail={
+                    "message": f"写入后项目常用区将达到 {used} 字节，超出 64 KB（{limit} 字节）精炼上限。",
+                    "used_bytes": active_knowledge_bytes(docs, is_global=False),
+                    "projected_bytes": used,
+                    "limit_bytes": limit,
+                    "files": current_files,
+                    "options": [
+                        "方案一（推荐）：将低频但仍有参考价值的非锁定文档使用 write_knowledge(action='archive') 移入归档区（仍可通过 search_archive 检索，不会丢失）。",
+                        "方案二：由 Codex 精简或合并现有常用区知识文档以释放空间后再写入。",
+                    ],
+                },
+            )
+
+        reason_suffix = f" - {body.reason.strip()}" if body.reason.strip() else ""
         message = (
-            f"Agent-Grant-{body.action} {body.path} by {u['email']} "
+            f"Agent-Grant-{body.action} {body.path} by {u['email']}{reason_suffix} "
             f"(grant {grant['id']}, granted by {grant['granted_by_email']})"
         )
-        if body.action == "delete":
-            message += f"\n\n{KNOWLEDGE_DELETE_PREFIX}{body.path}"
         head = publish(p["id"], p["head"], changes, message)
+        if archive_insert:
+            c.execute(
+                """INSERT INTO knowledge_archives(project, path, archived_by, reason)
+                   VALUES(%s, %s, %s, %s)
+                   ON CONFLICT(project, path) DO UPDATE
+                     SET archived_at=now(), archived_by=excluded.archived_by, reason=excluded.reason""",
+                (p["id"], archive_insert[0], u["id"], archive_insert[1]),
+            )
+        if archive_delete:
+            c.execute(
+                "DELETE FROM knowledge_archives WHERE project=%s AND path=%s",
+                (p["id"], archive_delete),
+            )
+        if unpin_path:
+            c.execute(
+                "DELETE FROM knowledge_pins WHERE project=%s AND path=%s",
+                (p["id"], unpin_path),
+            )
         c.execute(
-            "UPDATE runs SET status='superseded',finished=now() WHERE project=%s AND status='ready'",
-            (p["id"],),
-        )
-        c.execute(
-            "UPDATE projects SET head=%s,generation=generation+1,current_run=NULL WHERE id=%s",
+            "UPDATE projects SET head=%s,generation=generation+1 WHERE id=%s",
             (head, p["id"]),
         )
-        used = knowledge_bytes(merged)
     return {
         "head": head,
+        "project": p["remote"],
         "path": body.path,
         "action": body.action,
         "bytes": used,
-        "limit": knowledge_limit(),
+        "limit": None if is_global else limit,
     }
 
 
@@ -835,18 +1220,23 @@ def analyze(id: UUID, u=Depends(customer)):
     with connect() as c:
         p = scoped(c, id, u["org"], True)
         require_access(c, id, u["id"], "approve")
-        if p["remote"] == "@environment":
+        if is_global_remote(p["remote"]):
             raise HTTPException(400, "全组织共享库仅支持人工维护（临时授权整理），不支持轨迹分析")
+        if active_write_grant(c, id):
+            raise HTTPException(
+                409,
+                "知识库当前处于临时写入授权锁定中，释放授权后方可发起分析",
+            )
+        existing = active_approval_run(c, id)
+        if existing:
+            raise HTTPException(
+                409,
+                "当前知识库已有未完结的审批流程，同一知识库同一时刻仅允许进行一个审批流程",
+            )
         end = coverage(c, p)
         start = p["cursor"]
         if end <= start:
             raise HTTPException(409, "没有待分析的增量")
-        active = c.execute(
-            "SELECT id,status FROM runs WHERE project=%s AND kind='analysis' AND status IN ('queued','running') ORDER BY created DESC LIMIT 1",
-            (id,),
-        ).fetchone()
-        if active:
-            return active
         generation = p["generation"] + 1
         c.execute("UPDATE projects SET generation=%s WHERE id=%s", (generation, id))
         return c.execute(
@@ -890,17 +1280,27 @@ def project_runs(id: UUID, offset: int = 0, u=Depends(customer)):
         require_access(c, id, u["id"], "approve")
         return c.execute(
             """SELECT id, kind, status, created, start_seq, end_seq,
-                      report_summary, COALESCE(jsonb_array_length(suggestions), 0) AS items, published_head
+                      report_summary, apply_summary, apply_error, apply_attempts,
+                      COALESCE(jsonb_array_length(suggestions), 0) AS items, published_head
                FROM runs WHERE project=%s AND kind='analysis'
                ORDER BY created DESC, id DESC LIMIT 50 OFFSET %s""",
             (id, max(0, offset)),
         ).fetchall()
 
 
-def enforce_capacity(docs):
-    limit = knowledge_limit()
-    if knowledge_bytes(docs) > limit:
-        raise HTTPException(409, f"活跃知识库超过容量上限（{limit} 字节），需要精简或删除旧文档")
+@api.get("/api/runs/{run}/diff")
+def run_commit_diff(run: UUID, u=Depends(customer)):
+    with connect() as c:
+        r = scoped_run(c, run, u["org"], u["id"])
+    head = r.get("published_head") or ""
+    files = commit_diff_files(r["project"], head) if head and r["status"] == "published" else []
+    return {
+        "run_id": r["id"],
+        "status": r["status"],
+        "published_head": head,
+        "apply_summary": r.get("apply_summary") or "",
+        "files": files,
+    }
 
 
 class ItemDecision(BaseModel):
@@ -926,67 +1326,101 @@ def approve(run: UUID, body: Decision, u=Depends(customer)):
         p = scoped(c, r["project"], u["org"], True)
         require_access(c, p["id"], u["id"], "approve")
         r = scoped_run(c, run, u["org"], u["id"])
+        if active_write_grant(c, p["id"]):
+            raise HTTPException(409, "知识库当前处于临时写入授权锁定中，释放授权后方可提交审批")
         decisions = report_decisions(r, body)
-        if r["status"] == "approved" and r["decisions"] == decisions:
-            return {"head": r["published_head"], "decisions": decisions}
+        if r["status"] in ("approved", "published", "applying") and r["decisions"] == decisions:
+            return {"id": run, "status": r["status"], "head": r["published_head"], "decisions": decisions}
         if (
             r["status"] != "ready"
             or p["current_run"] != run
             or r["baseline"] != p["head"]
         ):
             raise HTTPException(409, "报告已变化，请重新查看")
-        head = p["head"]
-        selected = [r["suggestions"][item["item"]] for item in decisions if item["approved"]]
-        if selected:
-            docs = files_at(p["id"], head)
-            changes = {
-                item["path"]: None if item["action"] in ("delete", "archive") else item["markdown"]
-                for item in selected
-            }
-            changes = update_indexes(p["remote"], docs, changes)
-            enforce_capacity({path: text for path, text in (docs | changes).items() if text is not None})
-            message = f"Approve {run}"
-            deleted = [
-                f"{KNOWLEDGE_DELETE_PREFIX}{item['path']}"
-                for item in selected
-                if item["action"] == "delete"
-            ]
-            if deleted:
-                message += "\n\n" + "\n".join(deleted)
-            head = publish(p["id"], head, changes, message)
-        cursor = max(p["cursor"], r["end_seq"])
+
+        approved_count = sum(1 for item in decisions if item["approved"])
+        if approved_count == 0:
+            head = p["head"]
+            cursor = max(p["cursor"], r["end_seq"])
+            c.execute(
+                "UPDATE projects SET cursor=%s,generation=generation+1 WHERE id=%s",
+                (cursor, p["id"]),
+            )
+            c.execute(
+                """UPDATE runs SET status='approved',decisions=%s,approved_by=%s,approved_at=now(),
+                                  published_head=%s,finished=now()
+                   WHERE id=%s""",
+                (Jsonb(decisions), u["id"], head, run),
+            )
+            c.execute(
+                "INSERT INTO run_events(run,body) VALUES(%s,%s)",
+                (run, Jsonb({"type": "report.approved", "head": head, "approved_count": 0})),
+            )
+            return {"id": run, "status": "approved", "head": head, "decisions": decisions}
+
         c.execute(
-            "UPDATE projects SET head=%s,cursor=%s,generation=generation+1 WHERE id=%s",
-            (head, cursor, p["id"]),
-        )
-        c.execute(
-            """UPDATE runs SET status='approved',decisions=%s,approved_by=%s,approved_at=now(),published_head=%s
-               WHERE id=%s""",
-            (Jsonb(decisions), u["id"], head, run),
+            """UPDATE runs
+                  SET status='applying',
+                      decisions=%s,
+                      approved_by=%s,
+                      approved_at=now(),
+                      started=NULL,
+                      finished=NULL,
+                      apply_error=NULL
+                WHERE id=%s""",
+            (Jsonb(decisions), u["id"], run),
         )
         c.execute(
             "INSERT INTO run_events(run,body) VALUES(%s,%s)",
-            (run, Jsonb({"type": "report.approved", "head": head})),
+            (run, Jsonb({"type": "stage.changed", "stage": "applying", "approved_count": approved_count})),
         )
-        end = coverage(c, p)
-        in_flight = c.execute(
-            """SELECT id,actor FROM runs WHERE project=%s AND kind='analysis'
-               AND status IN ('queued','running') ORDER BY created DESC LIMIT 1""",
-            (p["id"],),
-        ).fetchone()
-        if in_flight:
-            c.execute(
-                """UPDATE runs SET status='superseded',finished=now() WHERE project=%s AND kind='analysis'
-                   AND status='queued'""",
-                (p["id"],),
-            )
-            if end > cursor:
-                c.execute(
-                    """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,kind,actor)
-                       VALUES(%s,%s,%s,%s,%s,%s,'queued','analysis',%s)""",
-                    (uuid4(), p["id"], p["generation"] + 1, head, cursor, end, in_flight["actor"]),
-                )
-        return {"head": head, "decisions": decisions}
+        return {"id": run, "status": "applying", "head": p["head"], "decisions": decisions}
+
+
+@api.post("/api/runs/{run}/retry-apply")
+def retry_apply(run: UUID, u=Depends(customer)):
+    with connect() as c:
+        r = scoped_run(c, run, u["org"], u["id"])
+        p = scoped(c, r["project"], u["org"], True)
+        require_access(c, p["id"], u["id"], "approve")
+        r = scoped_run(c, run, u["org"], u["id"])
+        if active_write_grant(c, p["id"]):
+            raise HTTPException(409, "知识库当前处于临时写入授权锁定中，释放授权后方可重试入库")
+        if r["status"] != "apply_failed":
+            raise HTTPException(409, "仅入库失败的审批单支持重试入库")
+        c.execute(
+            """UPDATE runs
+                  SET status='applying', started=NULL, finished=NULL, apply_error=NULL
+                WHERE id=%s""",
+            (run,),
+        )
+        c.execute(
+            "INSERT INTO run_events(run,body) VALUES(%s,%s)",
+            (run, Jsonb({"type": "stage.changed", "stage": "applying", "retry": True})),
+        )
+    return {"id": run, "status": "applying"}
+
+
+@api.post("/api/runs/{run}/cancel")
+def cancel_run(run: UUID, u=Depends(customer)):
+    with connect() as c:
+        r = scoped_run(c, run, u["org"], u["id"])
+        p = scoped(c, r["project"], u["org"], True)
+        require_access(c, p["id"], u["id"], "approve")
+        r = scoped_run(c, run, u["org"], u["id"])
+        if r["status"] not in ("ready", "apply_failed"):
+            raise HTTPException(409, "仅待审批或入库失败的审批单支持取消")
+        c.execute(
+            "UPDATE runs SET status='cancelled', finished=now() WHERE id=%s",
+            (run,),
+        )
+        if p["current_run"] == run:
+            c.execute("UPDATE projects SET current_run=NULL WHERE id=%s", (p["id"],))
+        c.execute(
+            "INSERT INTO run_events(run,body) VALUES(%s,%s)",
+            (run, Jsonb({"type": "report.cancelled"})),
+        )
+    return {"id": run, "status": "cancelled"}
 
 
 class ChangePassword(BaseModel):
@@ -1043,7 +1477,7 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
             for row in rows:
                 cursor = row["seq"]
                 yield f"id: {cursor}\ndata: {json.dumps(row['body'])}\n\n"
-            if len(rows) < 100 and r["status"] not in {"queued", "running"}:
+            if len(rows) < 100 and r["status"] not in {"queued", "running", "applying"}:
                 yield "event: end\ndata: " + json.dumps(r["status"]) + "\n\n"
                 return
             yield ": heartbeat\n\n"

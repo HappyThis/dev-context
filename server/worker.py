@@ -6,14 +6,14 @@ import time
 from agents import MaxTurnsExceeded
 from psycopg.types.json import Jsonb
 
-from .agent import AgentResult, record, run_agent
+from .agent import AgentResult, MAX_APPLY_ATTEMPTS, record, run_agent, run_apply_agent
 from .core import (
+    KNOWLEDGE_CATEGORIES,
     connect,
     detect_secret,
-    knowledge_bytes,
+    files_at,
     knowledge_limit,
-    update_indexes,
-    valid_knowledge_path,
+    publish,
 )
 from .evidence import AccessRevoked, Evidence
 
@@ -30,60 +30,74 @@ def evidence_values(value):
 
 
 def check(items, evidence):
-    known = evidence.documents
-    used = set()
-    projected_changes = {}
+    """Validate Stage 1 pure atomic business suggestions (decoupled from file paths)."""
     for item in items:
-        path = item.path
-        if not valid_knowledge_path(path) or path in used:
-            raise ValueError("路径必须位于固定 4 个分类目录内且不可重复")
-        if (item.action == "add") == (path in known):
-            raise ValueError("建议与知识基线不符")
-        if not item.title.strip() or not item.reason.strip() or not item.quote.strip():
-            raise ValueError("建议缺少标题、原因或引用")
-        if detect_secret(item.quote):
-            raise ValueError("引文疑似包含明文密钥或凭据，已拦截")
-        if item.action in ("add", "modify"):
-            if not (item.non_code_context or "").strip():
-                raise ValueError("建议缺少代码与本地运行之外的知识背景")
-            if not item.markdown.strip():
-                raise ValueError("建议缺少完整文档")
-            if detect_secret(item.markdown):
-                raise ValueError("文档内容疑似包含明文密钥或凭据，已拦截")
-        if item.action == "modify" and item.markdown == known[path]:
-            raise ValueError("建议未修改文档")
+        if item.action not in ("create", "update", "deprecate"):
+            raise ValueError(f"不支持的审批类型：{item.action}")
+        if item.category not in KNOWLEDGE_CATEGORIES:
+            raise ValueError(f"分类必须属于 4 大固定分类之一：{item.category}")
+        if (
+            not item.title.strip()
+            or not item.summary.strip()
+            or not item.content.strip()
+            or not item.reason.strip()
+            or not item.quote.strip()
+        ):
+            raise ValueError("建议缺少标题、摘要、要点正文、原因或原文引用")
+        if item.action in ("create", "update") and not (item.non_code_context or "").strip():
+            raise ValueError("新增或变更建议缺少代码与本地运行之外的知识背景说明")
+        for text_val in (
+            item.title,
+            item.summary,
+            item.content,
+            item.reason,
+            item.non_code_context or "",
+            item.quote,
+        ):
+            secret_err = detect_secret(text_val)
+            if secret_err:
+                raise ValueError(secret_err)
         values = list(evidence_values(evidence.trace(item.evidence_seq)["body"]))
         if not any(item.quote in value for value in values):
             raise ValueError("引文无法在授权原文中核对")
-        used.add(path)
-        projected_changes[path] = None if item.action == "delete" else item.markdown
-
-    if projected_changes:
-        indexed = update_indexes(evidence.remote, known, projected_changes)
-        merged = {k: v for k, v in (known | indexed).items() if v is not None}
-        limit = knowledge_limit()
-        if knowledge_bytes(merged) > limit:
-            raise ValueError(
-                f"预计发布后知识库总容量将超过上限（{limit} 字节），请精简或删除旧文档后再提议"
-            )
 
 
 def analyze(evidence):
     return asyncio.run(run_agent(evidence))
 
 
-def once(analyzer=analyze):
+def _claim_job():
     with connect() as db:
         db.execute(
             "UPDATE runs SET status='failed',finished=now() WHERE status='running' AND started<now()-interval '10 minutes'"
         )
-        run = db.execute(
+        db.execute(
+            """UPDATE runs SET status='apply_failed',
+                               apply_error=COALESCE(apply_error, '应用入库超时，请点击重试入库'),
+                               finished=now()
+               WHERE status='applying' AND started IS NOT NULL AND started<now()-interval '10 minutes'"""
+        )
+        # Prioritize Stage 2 applying runs so reviewers get fast commit feedback
+        applying = db.execute(
+            """UPDATE runs SET started=now() WHERE id=(
+               SELECT id FROM runs WHERE status='applying' AND started IS NULL
+               ORDER BY approved_at NULLS FIRST, created, id FOR UPDATE SKIP LOCKED LIMIT 1)
+               RETURNING *"""
+        ).fetchone()
+        if applying:
+            return "apply", applying
+
+        queued = db.execute(
             """UPDATE runs SET status='running',started=now() WHERE id=(
                SELECT id FROM runs WHERE status='queued' AND kind='analysis'
                ORDER BY created,id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *"""
         ).fetchone()
-    if not run:
-        return False
+        if queued:
+            return "analyze", queued
+    return None, None
+
+
+def _run_stage1(run, analyzer):
     try:
         evidence = Evidence(run)
         with connect() as db:
@@ -112,7 +126,6 @@ def once(analyzer=analyze):
                         (project["current_run"],),
                     )
                 if not suggestions:
-                    # 无符合准入标准的新知识：自动完结并推进分析游标，免去无意义的人工确认
                     status = "approved"
                     next_cursor = max(int(project["cursor"] or 0), int(run["end_seq"] or 0))
                     db.execute(
@@ -173,6 +186,159 @@ def once(analyzer=analyze):
                 (run["id"], Jsonb(detail)),
             )
     return True
+
+
+def _run_stage2(run, applier=None):
+    try:
+        with connect() as db:
+            project = db.execute(
+                "SELECT * FROM projects WHERE id=%s", (run["project"],)
+            ).fetchone()
+            if not project:
+                raise AccessRevoked("项目不存在")
+            pinned_rows = db.execute(
+                "SELECT path FROM knowledge_pins WHERE project=%s", (project["id"],)
+            ).fetchall()
+            pinned_paths = {row["path"] for row in pinned_rows}
+
+        suggestions = run["suggestions"] or []
+        decisions = run["decisions"] or []
+        # Strictly filter ONLY human-approved items; NEVER pass rejected items to Stage 2
+        approved_items = [
+            suggestions[d["item"]]
+            for d in decisions
+            if d.get("approved") and 0 <= d.get("item", -1) < len(suggestions)
+        ]
+        if not approved_items:
+            with connect() as db:
+                project = db.execute(
+                    "SELECT * FROM projects WHERE id=%s FOR UPDATE", (run["project"],)
+                ).fetchone()
+                next_cursor = max(int(project["cursor"] or 0), int(run["end_seq"] or 0))
+                db.execute(
+                    "UPDATE projects SET cursor=%s,current_run=%s WHERE id=%s",
+                    (next_cursor, run["id"], project["id"]),
+                )
+                db.execute(
+                    """UPDATE runs SET status='approved',published_head=%s,apply_error=NULL,finished=now()
+                       WHERE id=%s AND status='applying'""",
+                    (project["head"], run["id"]),
+                )
+            return True
+
+        current_docs = files_at(project["id"], project["head"])
+        apply_result, git_changes, archived_records, removed_active, attempts = asyncio.run(
+            run_apply_agent(
+                run_id=run["id"],
+                remote=project["remote"],
+                approved_items=approved_items,
+                current_docs=current_docs,
+                pinned_paths=pinned_paths,
+                limit_bytes=knowledge_limit(),
+                executor=applier,
+            )
+        )
+
+        with connect() as db:
+            project = db.execute(
+                "SELECT * FROM projects WHERE id=%s FOR UPDATE", (run["project"],)
+            ).fetchone()
+            still_applying = db.execute(
+                "SELECT 1 FROM runs WHERE id=%s AND status='applying' FOR UPDATE",
+                (run["id"],),
+            ).fetchone()
+            if not still_applying:
+                return True
+            summary = (apply_result.summary or "").strip() or "应用已批准知识变更"
+            commit_msg = f"Apply {run['id']}: {summary[:120]}"
+            new_head = publish(project["id"], project["head"], git_changes, commit_msg)
+
+            for arch_path, reason in archived_records:
+                db.execute(
+                    """INSERT INTO knowledge_archives(project, path, archived_by, reason)
+                       VALUES(%s, %s, %s, %s)
+                       ON CONFLICT(project, path) DO UPDATE
+                         SET archived_at=now(), archived_by=excluded.archived_by, reason=excluded.reason""",
+                    (project["id"], arch_path, run["approved_by"], reason),
+                )
+            for removed_path in removed_active:
+                db.execute(
+                    "DELETE FROM knowledge_pins WHERE project=%s AND path=%s",
+                    (project["id"], removed_path),
+                )
+
+            next_cursor = max(int(project["cursor"] or 0), int(run["end_seq"] or 0))
+            db.execute(
+                "UPDATE projects SET head=%s,cursor=%s,generation=generation+1,current_run=%s WHERE id=%s",
+                (new_head, next_cursor, run["id"], project["id"]),
+            )
+            db.execute(
+                """UPDATE runs
+                      SET status='published',
+                          published_head=%s,
+                          apply_summary=%s,
+                          apply_error=NULL,
+                          apply_attempts=apply_attempts+%s,
+                          finished=now()
+                    WHERE id=%s AND status='applying'""",
+                (new_head, summary, attempts, run["id"]),
+            )
+            db.execute(
+                "INSERT INTO run_events(run,body) VALUES(%s,%s)",
+                (
+                    run["id"],
+                    Jsonb(
+                        {
+                            "type": "agent.published",
+                            "published_head": new_head,
+                            "files_changed": len(git_changes),
+                            "archived": len(archived_records),
+                        }
+                    ),
+                ),
+            )
+    except (KeyboardInterrupt, SystemExit):
+        with connect() as db:
+            db.execute(
+                "UPDATE runs SET started=NULL WHERE id=%s AND status='applying'",
+                (run["id"],),
+            )
+        raise
+    except Exception as error:
+        message = str(error)[:500] or type(error).__name__
+        with connect() as db:
+            db.execute(
+                """UPDATE runs
+                      SET status='apply_failed',
+                          apply_error=%s,
+                          apply_attempts=apply_attempts+%s,
+                          finished=now()
+                    WHERE id=%s AND status='applying'""",
+                (message, MAX_APPLY_ATTEMPTS, run["id"]),
+            )
+            db.execute(
+                "INSERT INTO run_events(run,body) VALUES(%s,%s)",
+                (
+                    run["id"],
+                    Jsonb(
+                        {
+                            "type": "agent.apply_failed",
+                            "error": type(error).__name__,
+                            "message": message,
+                        }
+                    ),
+                ),
+            )
+    return True
+
+
+def once(analyzer=analyze, applier=None):
+    kind, run = _claim_job()
+    if not run:
+        return False
+    if kind == "apply":
+        return _run_stage2(run, applier=applier)
+    return _run_stage1(run, analyzer=analyzer)
 
 
 def stop_worker(_signum, _frame):

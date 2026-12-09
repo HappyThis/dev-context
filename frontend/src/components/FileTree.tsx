@@ -1,17 +1,17 @@
 import { useState, type ReactNode } from "react";
 import {
+  Briefcase,
   ChevronDown,
   ChevronRight,
   Compass,
   FileText,
   Folder,
   FolderOpen,
-  Globe,
-  Home,
   Link2,
-  ShieldAlert,
+  Lock,
+  Server,
 } from "lucide-react";
-import { CATEGORY_LABELS, KNOWLEDGE_CATEGORIES } from "@/lib/format";
+import { CATEGORY_LABELS, KNOWLEDGE_CATEGORIES, parseFrontmatterClient } from "@/lib/format";
 import type { KnowledgeCategory } from "@/lib/types";
 
 interface FileTreeProps {
@@ -19,13 +19,15 @@ interface FileTreeProps {
   files: Record<string, string>;
   selected: string;
   baseHash: string;
+  pinnedPaths?: Set<string>;
+  isGlobal?: boolean;
 }
 
-const CATEGORY_ICONS: Record<KnowledgeCategory, ReactNode> = {
-  deployment: <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
-  external: <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+export const CATEGORY_ICONS: Record<KnowledgeCategory, ReactNode> = {
+  domain: <Briefcase className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
   decisions: <Compass className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
-  operations: <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+  external: <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+  runtime: <Server className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
 };
 
 export function friendlyCategoryLabel(dir: string): string {
@@ -36,121 +38,67 @@ export function friendlyCategoryLabel(dir: string): string {
 }
 
 export function friendlyDocTitle(path: string, files: Record<string, string>): string {
-  if (path === "index.md") return "知识概览";
-  if (path.endsWith("/index.md")) {
-    const segs = path.slice(0, -"/index.md".length).split("/");
-    return friendlyCategoryLabel(segs[segs.length - 1] || "概览");
-  }
   const text = files[path];
   if (text) {
-    const match = text.match(/^#\s+(.+)$/m);
-    if (match?.[1]?.trim()) return match[1].trim();
+    return parseFrontmatterClient(text, path).title;
   }
   const base = path.split("/").pop() || path;
   return base.replace(/\.md$/i, "");
 }
 
-function CategorySection({
+function FolderGroup({
   dir,
-  group,
+  leaves,
   files,
   selected,
   baseHash,
+  pinnedPaths,
+  isGlobal,
 }: {
   dir: string;
-  group: string[];
+  leaves: string[];
   files: Record<string, string>;
   selected: string;
   baseHash: string;
+  pinnedPaths?: Set<string>;
+  isGlobal?: boolean;
 }) {
   const [open, setOpen] = useState(true);
-  const indexPath = `${dir}/index.md`;
-  const hasIndex = group.includes(indexPath);
-  const leaves = group
-    .filter((p) => p !== indexPath)
-    .sort((a, b) => a.localeCompare(b));
-  const isFolderActive = selected === indexPath;
-  const isKnownCategory = dir in CATEGORY_ICONS;
-  const label = friendlyCategoryLabel(dir);
+  const isKnownCategory = !isGlobal && dir in CATEGORY_ICONS;
+  const label = isGlobal ? dir : friendlyCategoryLabel(dir);
 
   return (
     <div className="mt-1">
-      <div
-        className={`flex items-center gap-0.5 rounded-[8px] transition-colors ${
-          isFolderActive
-            ? "bg-[var(--dc-accent-wash)] text-[var(--dc-accent)]"
-            : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)]"
-        }`}
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-1 rounded-[8px] px-1.5 py-1.5 text-left text-[12.5px] font-semibold text-[var(--dc-ink-secondary)] transition-colors hover:bg-[var(--dc-wash)] cursor-pointer"
       >
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          aria-expanded={open}
-          aria-label={`${open ? "收起" : "展开"} ${label}`}
-          className="inline-flex h-7 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--dc-faint)] hover:text-[var(--dc-ink)] cursor-pointer"
-        >
-          {open ? (
-            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+        <span className="inline-flex h-5 w-4 shrink-0 items-center justify-center text-[var(--dc-faint)]">
+          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        </span>
+        <span className="text-[var(--dc-muted)]">
+          {isKnownCategory ? (
+            CATEGORY_ICONS[dir as KnowledgeCategory]
+          ) : open ? (
+            <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            <Folder className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           )}
-        </button>
-
-        {hasIndex ? (
-          <a
-            href={`${baseHash}/${encodeURIComponent(indexPath)}`}
-            aria-current={isFolderActive ? "page" : undefined}
-            title={dir}
-            className={`flex min-w-0 flex-1 items-center justify-between gap-2 py-1.5 pr-2 text-[12.5px] no-underline ${
-              isFolderActive ? "font-semibold text-[var(--dc-accent)]" : "font-semibold text-inherit"
-            }`}
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className={isFolderActive ? "text-[var(--dc-accent)]" : "text-[var(--dc-muted)]"}>
-                {isKnownCategory ? (
-                  CATEGORY_ICONS[dir as KnowledgeCategory]
-                ) : open ? (
-                  <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                ) : (
-                  <Folder className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                )}
-              </span>
-              <span className="truncate">{label}</span>
-            </span>
-            <span className="rounded-full bg-[var(--dc-wash)] px-1.5 py-0.2 font-mono text-[10px] font-normal tabular-nums text-[var(--dc-faint)]">
-              {leaves.length}
-            </span>
-          </a>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            className="flex min-w-0 flex-1 items-center justify-between gap-2 py-1.5 pr-2 text-left text-[12.5px] font-semibold cursor-pointer"
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="text-[var(--dc-muted)]">
-                {isKnownCategory ? (
-                  CATEGORY_ICONS[dir as KnowledgeCategory]
-                ) : open ? (
-                  <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                ) : (
-                  <Folder className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                )}
-              </span>
-              <span className="truncate">{label}</span>
-            </span>
-            <span className="rounded-full bg-[var(--dc-wash)] px-1.5 py-0.2 font-mono text-[10px] font-normal tabular-nums text-[var(--dc-faint)]">
-              {leaves.length}
-            </span>
-          </button>
-        )}
-      </div>
+        </span>
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        <span className="rounded-full bg-[var(--dc-wash)] px-1.5 py-0.2 font-mono text-[10px] font-normal tabular-nums text-[var(--dc-faint)]">
+          {leaves.length}
+        </span>
+      </button>
 
       {open && leaves.length > 0 && (
         <div className="ml-3 mt-0.5 space-y-0.5 border-l border-[var(--dc-line)] pl-2.5">
           {leaves.map((path) => {
             const active = path === selected;
             const docLabel = friendlyDocTitle(path, files);
+            const isPinned = Boolean(pinnedPaths?.has(path));
             return (
               <a
                 key={path}
@@ -169,7 +117,12 @@ function CategorySection({
                   }`}
                   aria-hidden="true"
                 />
-                <span className="truncate">{docLabel}</span>
+                <span className="min-w-0 flex-1 truncate">{docLabel}</span>
+                {isPinned && (
+                  <span title="锁定常驻（禁止自动归档）" className="shrink-0 text-[var(--dc-accent)]">
+                    <Lock className="h-3 w-3" aria-hidden="true" />
+                  </span>
+                )}
               </a>
             );
           })}
@@ -179,77 +132,74 @@ function CategorySection({
   );
 }
 
-export function FileTree({ paths, files, selected, baseHash }: FileTreeProps) {
+export function FileTree({ paths, files, selected, baseHash, pinnedPaths, isGlobal }: FileTreeProps) {
   const rootLeaves: string[] = [];
-  const grouped = new Map<string, string[]>();
+  const groups = new Map<string, string[]>();
 
-  for (const path of paths) {
-    const slash = path.indexOf("/");
-    if (slash < 0) {
+  for (const path of [...paths].sort((a, b) => a.localeCompare(b))) {
+    const slashIdx = path.lastIndexOf("/");
+    if (slashIdx < 0) {
       rootLeaves.push(path);
     } else {
-      const dir = path.slice(0, slash);
-      const list = grouped.get(dir) ?? [];
+      const dir = path.slice(0, slashIdx);
+      const list = groups.get(dir) ?? [];
       list.push(path);
-      grouped.set(dir, list);
+      groups.set(dir, list);
     }
   }
 
-  rootLeaves.sort((a, b) => {
-    if (a === "index.md") return -1;
-    if (b === "index.md") return 1;
-    return a.localeCompare(b);
-  });
+  const orderedDirs = isGlobal
+    ? [...groups.keys()].sort((a, b) => a.localeCompare(b))
+    : [
+        ...KNOWLEDGE_CATEGORIES.filter((c) => groups.has(c)),
+        ...[...groups.keys()].filter((d) => !(KNOWLEDGE_CATEGORIES as readonly string[]).includes(d)).sort(),
+      ];
 
-  const orderedDirs = [
-    ...KNOWLEDGE_CATEGORIES.filter((cat) => grouped.has(cat)),
-    ...[...grouped.keys()].filter((dir) => !KNOWLEDGE_CATEGORIES.includes(dir as KnowledgeCategory)).sort(),
-  ];
+  if (rootLeaves.length === 0 && orderedDirs.length === 0) {
+    return (
+      <div className="px-2 py-6 text-center text-[12px] text-[var(--dc-faint)]">
+        暂无知识文档
+      </div>
+    );
+  }
 
   return (
-    <div className="flex flex-col gap-0.5">
+    <div className="space-y-0.5">
       {rootLeaves.map((path) => {
         const active = path === selected;
-        const isRootIndex = path === "index.md";
-        const label = friendlyDocTitle(path, files);
         return (
           <a
             key={path}
             href={`${baseHash}/${encodeURIComponent(path)}`}
             aria-current={active ? "page" : undefined}
             title={path}
-            className={`group flex items-center gap-2 rounded-[7px] px-2 py-1.5 text-[13px] leading-[1.4] no-underline transition-colors ${
+            className={`group flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-[13px] leading-[1.4] no-underline transition-colors ${
               active
                 ? "bg-[var(--dc-accent-wash)] font-semibold text-[var(--dc-accent)]"
                 : "text-[var(--dc-ink-secondary)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)]"
             }`}
           >
-            {isRootIndex ? (
-              <Home
-                className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[var(--dc-accent)]" : "text-[var(--dc-faint)]"}`}
-                aria-hidden="true"
-              />
-            ) : (
-              <FileText
-                className={`h-3.5 w-3.5 shrink-0 ${
-                  active ? "text-[var(--dc-accent)]" : "text-[var(--dc-faint)] group-hover:text-[var(--dc-muted)]"
-                }`}
-                aria-hidden="true"
-              />
-            )}
-            <span className="truncate">{label}</span>
+            <FileText
+              className={`h-3.5 w-3.5 shrink-0 ${
+                active ? "text-[var(--dc-accent)]" : "text-[var(--dc-faint)]"
+              }`}
+              aria-hidden="true"
+            />
+            <span className="min-w-0 flex-1 truncate">{friendlyDocTitle(path, files)}</span>
           </a>
         );
       })}
 
       {orderedDirs.map((dir) => (
-        <CategorySection
+        <FolderGroup
           key={dir}
           dir={dir}
-          group={grouped.get(dir) ?? []}
+          leaves={groups.get(dir) ?? []}
           files={files}
           selected={selected}
           baseHash={baseHash}
+          pinnedPaths={pinnedPaths}
+          isGlobal={isGlobal}
         />
       ))}
     </div>

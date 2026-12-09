@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS runs(
     request jsonb, reply jsonb, report_summary text, suggestions jsonb, decisions jsonb,
     approved_by uuid REFERENCES accounts, approved_at timestamptz, published_head text,
     skill_sha256 text, agent_config jsonb,
+    apply_summary text, apply_error text, apply_attempts integer NOT NULL DEFAULT 0,
     created timestamptz DEFAULT now() NOT NULL, started timestamptz, finished timestamptz
 );
 CREATE TABLE IF NOT EXISTS run_events(seq bigserial PRIMARY KEY, run uuid NOT NULL REFERENCES runs, body jsonb NOT NULL, created timestamptz DEFAULT now() NOT NULL);
@@ -29,5 +30,20 @@ CREATE TABLE IF NOT EXISTS knowledge_write_grants(
     revoked_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS knowledge_write_grants_lookup ON knowledge_write_grants(project, account, expires_at DESC);
+CREATE TABLE IF NOT EXISTS knowledge_pins(
+    project uuid NOT NULL REFERENCES projects ON DELETE CASCADE,
+    path text NOT NULL,
+    pinned_by uuid REFERENCES accounts,
+    pinned_at timestamptz DEFAULT now() NOT NULL,
+    PRIMARY KEY(project, path)
+);
+CREATE TABLE IF NOT EXISTS knowledge_archives(
+    project uuid NOT NULL REFERENCES projects ON DELETE CASCADE,
+    path text NOT NULL,
+    archived_by uuid REFERENCES accounts,
+    archived_at timestamptz DEFAULT now() NOT NULL,
+    reason text NOT NULL DEFAULT '',
+    PRIMARY KEY(project, path)
+);
 CREATE TABLE IF NOT EXISTS device_codes(device_hash text PRIMARY KEY,user_code text UNIQUE NOT NULL,expires timestamptz NOT NULL,account uuid REFERENCES accounts);
 CREATE TABLE IF NOT EXISTS schema_migrations(version text PRIMARY KEY);

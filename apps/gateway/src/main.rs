@@ -673,43 +673,18 @@ async fn flush(a: &App) -> Result<bool> {
     }
     Ok(false)
 }
-async fn search(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
-    ipc(&a, &h)?;
-    let (_, _, token) = a
-        .identity()
-        .map_err(internal)?
-        .ok_or((StatusCode::UNAUTHORIZED, "login required".into()))?;
-    let repository = body["repository"]
-        .as_str()
-        .ok_or((StatusCode::BAD_REQUEST, "repository required".into()))?;
-    let r = a
-        .client
-        .get(format!("{}/api/search", a.backend))
-        .bearer_auth(&token)
-        .query(&[
-            ("repository", repository),
-            ("q", body["query"].as_str().unwrap_or("")),
-        ])
-        .send()
-        .await
-        .map_err(internal)?;
-    a.check_auth_status(r.status(), &token).map_err(internal)?;
-    if !r.status().is_success() {
-        return Err((r.status(), "knowledge lookup failed".into()));
-    }
-    Ok(Json(r.json().await.map_err(internal)?))
-}
 async fn knowledge_files(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
     ipc(&a, &h)?;
     let (_, _, token) = a
         .identity()
         .map_err(internal)?
         .ok_or((StatusCode::UNAUTHORIZED, "login required".into()))?;
-    let repository = body["repository"]
+    let project = body["project"]
         .as_str()
-        .ok_or((StatusCode::BAD_REQUEST, "repository required".into()))?;
-    let mut query = vec![("repository", repository)];
-    if let Some(path) = body["path"].as_str() {
+        .or_else(|| body["repository"].as_str())
+        .ok_or((StatusCode::BAD_REQUEST, "project required".into()))?;
+    let mut query = vec![("project", project)];
+    if let Some(path) = body["path"].as_str().filter(|p| !p.trim().is_empty()) {
         query.push(("path", path));
     }
     let r = a
@@ -724,6 +699,42 @@ async fn knowledge_files(State(a): State<App>, h: HeaderMap, Json(body): Json<Va
     a.check_auth_status(status, &token).map_err(internal)?;
     if !status.is_success() {
         let detail = r.text().await.unwrap_or_else(|_| "knowledge read failed".into());
+        return Err((status, detail));
+    }
+    Ok(Json(r.json().await.map_err(internal)?))
+}
+async fn archive_search(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    ipc(&a, &h)?;
+    let (_, _, token) = a
+        .identity()
+        .map_err(internal)?
+        .ok_or((StatusCode::UNAUTHORIZED, "login required".into()))?;
+    let project = body["project"]
+        .as_str()
+        .or_else(|| body["repository"].as_str())
+        .ok_or((StatusCode::BAD_REQUEST, "project required".into()))?;
+    let mut query: Vec<(&str, String)> = vec![
+        ("project", project.to_owned()),
+        ("query", body["query"].as_str().unwrap_or("").to_owned()),
+    ];
+    if let Some(cat) = body["category"].as_str().filter(|c| !c.trim().is_empty()) {
+        query.push(("category", cat.to_owned()));
+    }
+    if let Some(limit) = body["limit"].as_u64() {
+        query.push(("limit", limit.to_string()));
+    }
+    let r = a
+        .client
+        .get(format!("{}/api/knowledge/archive/search", a.backend))
+        .bearer_auth(&token)
+        .query(&query)
+        .send()
+        .await
+        .map_err(internal)?;
+    let status = r.status();
+    a.check_auth_status(status, &token).map_err(internal)?;
+    if !status.is_success() {
+        let detail = r.text().await.unwrap_or_else(|_| "archive search failed".into());
         return Err((status, detail));
     }
     Ok(Json(r.json().await.map_err(internal)?))
@@ -772,33 +783,39 @@ async fn initial_context(app: &App, body: &Value) -> Result<Value> {
     repos.insert("@environment".to_owned());
     let mut parts = Vec::new();
     for repo in repos {
-        let rows: Vec<Value> = app
+        let resp = match app
             .client
-            .get(format!("{}/api/search", app.backend))
+            .get(format!("{}/api/knowledge/manifest", app.backend))
             .bearer_auth(&token)
-            .query(&[("repository", repo.as_str()), ("q", "index.md")])
+            .query(&[("repository", repo.as_str())])
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        for row in rows.iter().filter(|r| r["path"] == "index.md") {
-            if let Some(raw) = row["text"].as_str() {
-                let text = if repo == "@environment" {
-                    raw
-                } else {
-                    raw.split("<!-- devcontext:files -->").next().unwrap_or(raw)
-                };
-                parts.push(format!("{repo} ({})\n{text}", row["version"]));
-            }
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let _ = app.check_auth_status(resp.status(), &token);
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(manifest) = resp.json::<Value>().await else {
+            continue;
+        };
+        if let Some(formatted) = manifest["formatted"].as_str().filter(|s| !s.trim().is_empty()) {
+            let label = manifest["repository"].as_str().unwrap_or(repo.as_str());
+            parts.push(format!("### {label}\n{formatted}"));
         }
     }
     if parts.is_empty() {
         Ok(json!({}))
     } else {
-        Ok(
-            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":parts.join("\n\n")}}),
-        )
+        let header = "DevContext 常用知识清单（按需调用 `read_knowledge` 读取全文；若需历史/低频背景请调用 `search_archive` 检索项目归档区）：";
+        Ok(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": format!("{header}\n\n{}", parts.join("\n\n"))
+            }
+        }))
     }
 }
 async fn serve(a: App) -> Result<()> {
@@ -868,8 +885,8 @@ async fn serve(a: App) -> Result<()> {
         .route("/context", post(context))
         .route("/shutdown", post(shutdown))
         .route("/capture", post(capture))
-        .route("/search", post(search))
         .route("/knowledge/files", post(knowledge_files))
+        .route("/knowledge/archive/search", post(archive_search))
         .route("/knowledge/write", post(knowledge_write))
         .with_state(a);
     axum::serve(listener, router)
@@ -898,56 +915,100 @@ async fn mcp(a: &App) -> Result<()> {
         let Some(id) = req.get("id") else { continue };
         let result = match req["method"].as_str() {
             Some("initialize") => {
-                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"devcontext","version":"0.2.0"}})
+                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"devcontext","version":"2.0.0"}})
             }
             Some("tools/list") => {
                 json!({"tools":[
                     {
-                        "name":"search_knowledge",
-                        "description":"Search the published knowledge of a repository by its Git remote URL (or @environment)",
-                        "inputSchema":{
-                            "type":"object",
-                            "properties":{
-                                "repository":{"type":"string"},
-                                "query":{"type":"string"}
-                            },
-                            "required":["repository"]
-                        }
-                    },
-                    {
                         "name":"read_knowledge",
-                        "description":"List knowledge files, capacity usage, and temporary write grant status for a repository, or read one full Markdown file by path",
+                        "description":"Read one full knowledge document (active or archive/...) from a DevContext knowledge library, or omit path to list the active description manifest (path, name, description). Pure read-only tool; does not probe write permissions.",
                         "inputSchema":{
                             "type":"object",
                             "properties":{
-                                "repository":{"type":"string"},
-                                "path":{"type":"string"}
+                                "project":{
+                                    "type":"string",
+                                    "description":"Target knowledge library identifier: Git remote URL of the repository, or '@environment' for the org-wide shared library."
+                                },
+                                "path":{
+                                    "type":"string",
+                                    "description":"Optional document path to read in full (e.g. 'runtime/trial-ops.md' or 'archive/runtime/old-ops.md'). Omit to list all active documents with name and description."
+                                }
                             },
-                            "required":["repository"]
+                            "required":["project"]
                         }
                     },
                     {
                         "name":"write_knowledge",
-                        "description":"Create, update, or delete a knowledge file under deployment/, external/, decisions/, or operations/. Requires an active temporary write grant opened in the DevContext web console.",
+                        "description":"Write, update, delete, archive, or restore a knowledge document in DevContext. Call directly when the user asks to record or organize knowledge (no pre-flight permission check needed). All written Markdown MUST start with valid YAML Frontmatter (lowercase English slug 'name' + non-empty 'description' <= 500 chars) and contain zero plaintext secrets. If unauthorized (403) or over 64KB project budget (409), follow the returned guidance.",
                         "inputSchema":{
                             "type":"object",
                             "properties":{
-                                "repository":{"type":"string"},
-                                "action":{"type":"string","enum":["write","delete"]},
-                                "path":{"type":"string"},
-                                "markdown":{"type":"string"},
-                                "baseline":{"type":"string"}
+                                "project":{
+                                    "type":"string",
+                                    "description":"Target knowledge library identifier: Git remote URL of a project repository, or '@environment' for the org-wide shared library."
+                                },
+                                "action":{
+                                    "type":"string",
+                                    "enum":["write","delete","archive","restore"],
+                                    "description":"Operation type: 'write' creates/updates a document; 'delete' permanently removes a wrong/obsolete document; 'archive' moves a low-frequency valid project doc to archive/; 'restore' moves an archived project doc back to active. ('archive' and 'restore' are project-only.)"
+                                },
+                                "path":{
+                                    "type":"string",
+                                    "description":"Target document path. For project repos: single-level lowercase English path under domain/, decisions/, external/, or runtime/ (e.g. 'runtime/deploy.md'), or 'archive/<category>/<slug>.md' for restore/delete. For '@environment': lowercase English slug directory/filename ending in .md."
+                                },
+                                "markdown":{
+                                    "type":"string",
+                                    "description":"Full Markdown document required when action='write'. Must begin with '---\\nname: <english-slug>\\ndescription: <when to read & topic scope>\\n---\\n' followed by non-empty structured Markdown body."
+                                },
+                                "reason":{
+                                    "type":"string",
+                                    "description":"Concise reason for the change or archive operation (recommended for audit trail and required context for archiving)."
+                                },
+                                "baseline":{
+                                    "type":"string",
+                                    "description":"Optional Git head SHA for optimistic concurrency check."
+                                }
                             },
-                            "required":["repository","action","path"]
+                            "required":["project","action","path"]
+                        }
+                    },
+                    {
+                        "name":"search_archive",
+                        "description":"Search the archived cold zone (archive/) of a project knowledge library by keywords and optional category. Use when investigating historical decisions, retired modules, or low-frequency facts absent from the SessionStart active manifest. Not available for '@environment'.",
+                        "inputSchema":{
+                            "type":"object",
+                            "properties":{
+                                "project":{
+                                    "type":"string",
+                                    "description":"Git remote URL of the target project knowledge library (must be a project repo; '@environment' has no archive zone)."
+                                },
+                                "query":{
+                                    "type":"string",
+                                    "description":"Space-separated search keywords matched against archived doc name, description, path, archive reason, and body."
+                                },
+                                "category":{
+                                    "type":"string",
+                                    "enum":["domain","decisions","external","runtime"],
+                                    "description":"Optional filter restricting search to one of the 4 fixed project categories."
+                                },
+                                "limit":{
+                                    "type":"integer",
+                                    "minimum":1,
+                                    "maximum":50,
+                                    "default":10,
+                                    "description":"Maximum number of archived matches to return (1-50, default 10)."
+                                }
+                            },
+                            "required":["project","query"]
                         }
                     }
                 ]})
             }
             Some("tools/call") => {
                 let endpoint = match req["params"]["name"].as_str() {
-                    Some("search_knowledge") => Some("search"),
                     Some("read_knowledge") => Some("knowledge/files"),
                     Some("write_knowledge") => Some("knowledge/write"),
+                    Some("search_archive") => Some("knowledge/archive/search"),
                     _ => None,
                 };
                 match endpoint {

@@ -12,18 +12,27 @@ from test_pipeline import assign_reviewer, auth, decision, report, tenant
 
 
 def test_offline_unit_suite_tools_budget_git_and_openapi(tmp_path, monkeypatch):
-    # 1. FastAPI OpenAPI schema builds cleanly and removes chat routes.
+    # 1. FastAPI OpenAPI schema builds cleanly with V2 routes and without old chat/search routes.
     schema = api.openapi()
     paths = set(schema["paths"])
     assert "/api/projects/{id}/write-grant" in paths
+    assert "/api/projects/{id}/pins" in paths
+    assert "/api/projects/{id}/archive" in paths
+    assert "/api/projects/{id}/restore" in paths
+    assert "/api/knowledge/manifest" in paths
+    assert "/api/knowledge/archive/search" in paths
     assert "/api/knowledge/write" in paths
     assert "/api/knowledge/files" in paths
+    assert "/api/runs/{run}/retry-apply" in paths
+    assert "/api/runs/{run}/diff" in paths
     assert "/api/projects/{id}/chat" not in paths
 
-    # 2. Skill loads cleanly and enforces fixed categories + no secrets.
+    # 2. Both Stage 1 & Stage 2 Skills load cleanly with V2 categories + no secrets.
     skill_body, skill_sha = agent.load_skill_text()
     assert len(skill_sha) == 64
-    assert "deployment/" in skill_body and "No Plaintext Secrets" in skill_body
+    assert "domain" in skill_body and "runtime" in skill_body and "deprecate" in skill_body
+    apply_body, apply_sha = agent.load_skill_text(agent.APPLY_SKILL_FILE, "apply-knowledge")
+    assert len(apply_sha) == 64 and "pinned_paths" in apply_body
 
     # 3. Per-turn budget guard defers excess parallel calls cleanly.
     ctx = agent.Context(evidence=None, skill_body=skill_body, skill_sha256=skill_sha, turn_char_budget=500)
@@ -58,22 +67,21 @@ def test_offline_unit_suite_tools_budget_git_and_openapi(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         dummy_ev._compile_where([{"field": "seq; DROP TABLE events", "op": "eq", "value": 1}])
 
-    # 6. Bare Git publish, flat 4-category index update, and revision history work offline.
+    # 6. Bare Git publish (V2 without index.md), commit diff, and revision history work offline.
     monkeypatch.setattr(core, "DATA", tmp_path)
     proj = uuid4()
-    docs0 = {}
-    ch1 = core.update_indexes("example.test/app", docs0, {"deployment/prod.md": "# Prod\n\nv1\n"})
-    h1 = core.publish(proj, "", ch1, "v1")
+    md1 = "---\nname: prod-ops\ndescription: 生产部署必读\n---\n\n# Prod\n\nv1\n"
+    md2 = "---\nname: prod-ops\ndescription: 生产部署必读 v2\n---\n\n# Prod\n\nv2\n"
+    h1 = core.publish(proj, "", {"runtime/prod-ops.md": md1}, "v1")
     docs1 = core.files_at(proj, h1)
-    assert "deployment/prod.md" in docs1 and "index.md" in docs1
-    assert "deployment/index.md" not in docs1
-    assert "[Prod](deployment/prod.md)" in docs1["index.md"]
-    ch2 = core.update_indexes("example.test/app", docs1, {"deployment/prod.md": "# Prod\n\nv2\n"})
-    h2 = core.publish(proj, h1, ch2, "v2")
+    assert "runtime/prod-ops.md" in docs1 and "index.md" not in docs1
+    h2 = core.publish(proj, h1, {"runtime/prod-ops.md": md2}, "v2")
     assert core.revision_in_history(proj, h1, h2)
-    assert len(core.file_revision_details(proj, h2, "deployment/prod.md")) == 2
-    assert core.file_at(proj, h1, "deployment/prod.md") == "# Prod\n\nv1\n"
-    assert core.file_at(proj, h2, "deployment/prod.md") == "# Prod\n\nv2\n"
+    assert len(core.file_revision_details(proj, h2, "runtime/prod-ops.md")) == 2
+    assert core.file_at(proj, h1, "runtime/prod-ops.md") == md1
+    assert core.file_at(proj, h2, "runtime/prod-ops.md") == md2
+    diffs = core.commit_diff_files(proj, h2)
+    assert len(diffs) == 1 and diffs[0]["change"] == "modified" and diffs[0]["path"] == "runtime/prod-ops.md"
 
 
 def add_trace(client, user, remote, event_id, prompt, session_id="dev", kind="UserPromptSubmit", body=None):
@@ -158,9 +166,12 @@ def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(clien
     company = next(p["id"] for p in projects if p["remote"] == "@environment")
 
     # Seed two Git revisions on target project and one on company @environment.
-    rev1 = core.publish(project, "", {"deployment/prod.md": "# Prod\n\n## Domain\nold.example.com\n\n## Cluster\nus-east-1\n"}, "Initial")
-    rev2 = core.publish(project, rev1, {"deployment/prod.md": "# Prod\n\n## Domain\nprod.orders.example.com\n\n## Cluster\neu-west-1\n"}, "Update domain")
-    company_head = core.publish(company, "", {"operations/proxy.md": "# Proxy\n\nUse corp proxy."}, "Seed company")
+    v1_md = "---\nname: prod-ops\ndescription: 生产部署域名\n---\n\n# Prod\n\n## Domain\nold.example.com\n\n## Cluster\nus-east-1\n"
+    v2_md = "---\nname: prod-ops\ndescription: 生产部署最新域名\n---\n\n# Prod\n\n## Domain\nprod.orders.example.com\n\n## Cluster\neu-west-1\n"
+    co_md = "---\nname: corp-proxy\ndescription: 公司代理说明\n---\n\n# Proxy\n\nUse corp proxy.\n"
+    rev1 = core.publish(project, "", {"runtime/prod-ops.md": v1_md}, "Initial")
+    rev2 = core.publish(project, rev1, {"runtime/prod-ops.md": v2_md}, "Update domain")
+    company_head = core.publish(company, "", {"infra/proxy.md": co_md}, "Seed company")
     with core.connect() as db:
         db.execute("UPDATE projects SET head=%s WHERE id=%s", (rev2, project))
         db.execute("UPDATE projects SET head=%s WHERE id=%s", (company_head, company))
@@ -179,9 +190,9 @@ def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(clien
     assert brief["sessions"][0]["session_id"] == "sess-1"
     assert brief["sessions"][0]["prompt_seqs"] == [s1]
     assert brief["capacity"]["used_bytes"] > 0 and brief["capacity"]["limit_bytes"] == 65536
-    assert brief["knowledge_outline"]["target"][0]["path"] == "deployment/prod.md"
-    assert "## Domain" in brief["knowledge_outline"]["target"][0]["headings"]
-    assert brief["knowledge_outline"]["company"][0]["path"] == "operations/proxy.md"
+    assert brief["knowledge_outline"]["target_active"][0]["path"] == "runtime/prod-ops.md"
+    assert brief["knowledge_outline"]["target_active"][0]["name"] == "prod-ops"
+    assert brief["knowledge_outline"]["company"][0]["path"] == "infra/proxy.md"
     assert "recent_rejections" not in brief
 
     # 2. Structured Query DSL (query_traces): filtering, grouping, anti-injection, strict scope lock
@@ -224,21 +235,21 @@ def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(clien
     assert tail["text"].endswith("FINAL_ERROR_LINE")
 
     # 4. Knowledge Reader (read_knowledge): heading section, search, historical Git revisions, company RBAC
-    sec = ev.read_knowledge(path="deployment/prod.md", heading="Cluster")
+    sec = ev.read_knowledge(path="runtime/prod-ops.md", heading="Cluster")
     assert "eu-west-1" in sec["text"] and "prod.orders.example.com" not in sec["text"]
 
-    hist = ev.read_knowledge(path="deployment/prod.md", view="history")
+    hist = ev.read_knowledge(path="runtime/prod-ops.md", view="history")
     assert hist["total"] == 2
-    old_ver = ev.read_knowledge(path="deployment/prod.md", revision=rev1)
+    old_ver = ev.read_knowledge(path="runtime/prod-ops.md", revision=rev1)
     assert "old.example.com" in old_ver["text"]
 
     company_search = ev.read_knowledge(library="company", query="corp proxy")
-    assert company_search["rows"][0]["path"] == "operations/proxy.md"
+    assert company_search["rows"][0]["path"] == "infra/proxy.md"
     # Revoking access to company library immediately blocks company reads.
     account = client.get("/api/me", headers=user).json()["id"]
     client.put(f"/api/orgs/{org}/projects/{company}/access", headers=admin, json={"roles": {account: "none"}}).raise_for_status()
     with pytest.raises(AccessRevoked):
-        ev.read_knowledge(library="company", path="operations/proxy.md")
+        ev.read_knowledge(library="company", path="infra/proxy.md")
 
 
 def response_stream(turn, output):
@@ -295,12 +306,13 @@ def test_sdk_parallel_3_tools_and_compaction(client, monkeypatch):
 
     request_bodies = []
     proposal = dict(
-        action="add",
-        path="deployment/prod-domain.md",
+        action="create",
+        category="runtime",
         title="生产域名与部署地址",
+        summary="记录生产环境对外域名 prod.agent.example.com",
+        content="## 生产入口\n- 生产环境域名：`prod.agent.example.com`",
         reason="记录生产环境对外域名",
         non_code_context="生产域名部署在仓库外的 DNS 与网关配置中，读或运行本地代码都无法得知。",
-        markdown="# 生产域名\n\n生产环境域名：`prod.agent.example.com`",
         evidence_seq=seq,
         quote=quote,
     )
@@ -338,7 +350,7 @@ def test_sdk_parallel_3_tools_and_compaction(client, monkeypatch):
         turn = len(request_bodies)
         if turn == 1:
             assert "# Skill: analyze-traces" in body["instructions"]
-            assert "deployment/" in body["instructions"]
+            assert "runtime" in body["instructions"]
         if turn == 2:
             assert any(item.get("type") == "function_call_output" and quote in item["output"] for item in body["input"])
         return response_stream(turn, emitted[turn - 1])
