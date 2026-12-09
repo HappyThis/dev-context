@@ -565,7 +565,7 @@ export function OrgAdminView({
                                 </span>
                               ))
                             ) : (
-                              <span className="text-[12px] text-[var(--dc-faint)]">未指派审批人</span>
+                              <span className="text-[12px] text-[var(--dc-faint)]">默认仅组织管理员可审批</span>
                             )}
                             {blockedCount > 0 && <Badge tone="neutral">禁用 {blockedCount}</Badge>}
                           </div>
@@ -575,6 +575,11 @@ export function OrgAdminView({
                               {lib.active_count ?? 0} 篇{isNonRepo ? "文档" : "常用"}
                               {!isNonRepo && (lib.archive_count ?? 0) > 0 ? ` · ${lib.archive_count} 归档` : ""}
                             </span>
+                            {!isNonRepo && (lib.pending_events ?? 0) > 0 && (
+                              <Badge tone="accent">
+                                {lib.pending_sessions ?? 0} 场会话 · {lib.pending_events} 条待分析
+                              </Badge>
+                            )}
                             {lib.active_grant && (
                               <span className="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--dc-warning-line)] bg-[var(--dc-warning-wash)] px-2 py-0.5 text-[11px] text-[var(--dc-warning)]">
                                 <span>

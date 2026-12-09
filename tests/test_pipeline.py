@@ -829,7 +829,7 @@ def test_org_admin_delegation_anti_coup_and_member_governance(client):
         cl.post(f"/api/org/accounts/{alice_id}/reset-password", headers=bob).status_code == 403
     )
 
-    # Self-resign succeeds when >= 2 enabled org_admins exist
+    # Self-resign succeeds when >= 2 enabled org_admins exist; inherited full-library approve drops cleanly
     cl.put(
         f"/api/org/accounts/{alice_id}/org-role",
         json={"org_role": "member"},
@@ -837,6 +837,8 @@ def test_org_admin_delegation_anti_coup_and_member_governance(client):
     ).raise_for_status()
     assert cl.get("/api/me", headers=alice).json()["org_role"] == "member"
     assert cl.get("/api/org/overview", headers=alice).status_code == 403
+    alice_after = {p["remote"]: p for p in cl.get("/api/projects", headers=alice).json()}
+    assert alice_after["@environment"]["can_approve"] is False
 
     # Platform admin fallback can revoke bob and re-appoint alice
     cl.put(
@@ -1045,17 +1047,26 @@ def test_org_admin_precreate_project_and_custom_capacity_limits(client, monkeypa
         ).fetchall()
     assert len(rows) == 1 and str(rows[0]["id"]) == pay_id
 
-    # Clear custom byte_limit -> falls back to org default 32 KB; verify write enforcement
+    # Clear custom byte_limit -> falls back to org default 32 KB;
+    # org_admin dynamically inherits full 'approve' access without explicit reviewers entry!
     cl.put(
         f"/api/org/libraries/{pay_id}",
         json={"clear_byte_limit": True},
         headers=oa,
     ).raise_for_status()
-    cl.put(
-        f"/api/org/libraries/{pay_id}/access",
-        json={"roles": {oa_id: "approve"}},
-        headers=oa,
-    ).raise_for_status()
+    # Explicitly trying to override an org_admin's per-library role is rejected (422)
+    assert (
+        cl.put(
+            f"/api/org/libraries/{pay_id}/access",
+            json={"roles": {oa_id: "none"}},
+            headers=oa,
+        ).status_code
+        == 422
+    )
+    # org_admin sees pending traces and can create write grants / analyze directly
+    oa_projs = {p["id"]: p for p in cl.get("/api/projects", headers=oa).json()}
+    assert oa_projs[pay_id]["can_approve"] is True
+    assert oa_projs[pay_id]["pending_events"] == 1
     cl.post(
         f"/api/projects/{pay_id}/write-grant",
         json={"duration_minutes": 30},

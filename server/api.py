@@ -291,23 +291,6 @@ class Organization(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
-def _grant_env_approve_if_org_admin(c, org_id, account_id):
-    env = c.execute(
-        "SELECT id FROM projects WHERE org=%s AND remote='@environment'", (org_id,)
-    ).fetchone()
-    if env:
-        existing = c.execute(
-            "SELECT role FROM reviewers WHERE project=%s AND account=%s",
-            (env["id"], account_id),
-        ).fetchone()
-        if not existing or existing["role"] != "none":
-            c.execute(
-                """INSERT INTO reviewers(project,account,role) VALUES(%s,%s,'approve')
-                   ON CONFLICT(project,account) DO UPDATE SET role='approve'""",
-                (env["id"], account_id),
-            )
-
-
 @api.post("/api/orgs", status_code=201)
 def add_org(body: Organization, u=Depends(admin)):
     if not body.name.strip():
@@ -370,8 +353,6 @@ def add_account(org: UUID, body: Account, u=Depends(admin)):
                 "INSERT INTO accounts(id,org,email,password,enabled,org_role) VALUES(%s,%s,%s,%s,true,%s)",
                 (acc_id, org, body.email.lower(), hasher.hash(password), body.org_role),
             )
-            if body.org_role == "org_admin":
-                _grant_env_approve_if_org_admin(c, org, acc_id)
         return {
             "id": acc_id,
             "email": body.email.lower(),
@@ -395,8 +376,6 @@ def admin_set_org_role(org: UUID, account: UUID, body: OrgRoleChange, u=Depends(
         ).fetchone()
         if not row:
             raise HTTPException(404, "账号不存在")
-        if body.org_role == "org_admin":
-            _grant_env_approve_if_org_admin(c, org, account)
     return row
 
 
@@ -492,9 +471,13 @@ ACCESS_MESSAGE = {
 
 def access_role(c, project, actor):
     row = c.execute(
-        """SELECT coalesce(r.role, p.default_access) AS role
+        """SELECT CASE
+                    WHEN a.org_role = 'org_admin' AND a.enabled THEN 'approve'
+                    ELSE coalesce(r.role, p.default_access)
+                  END AS role
              FROM projects p
-             LEFT JOIN reviewers r ON r.project=p.id AND r.account=%s
+             JOIN accounts a ON a.id=%s AND a.org=p.org
+             LEFT JOIN reviewers r ON r.project=p.id AND r.account=a.id
             WHERE p.id=%s""",
         (actor, project),
     ).fetchone()
@@ -522,7 +505,8 @@ def active_write_grant(c, project, actor=None):
             JOIN accounts granter ON granter.id = g.granted_by
             LEFT JOIN reviewers r ON r.project = g.project AND r.account = g.account
             WHERE g.project=%s AND g.revoked_at IS NULL AND g.expires_at > now()
-              AND target.enabled AND coalesce(r.role, p.default_access) <> 'none'{extra}
+              AND target.enabled
+              AND (target.org_role = 'org_admin' OR coalesce(r.role, p.default_access) <> 'none'){extra}
             ORDER BY g.created DESC LIMIT 1""",
         params,
     ).fetchone()
@@ -535,11 +519,17 @@ class AccessChanges(BaseModel):
 def _apply_access_changes(c, org: UUID, p: dict, roles: dict[UUID, Literal["none", "read", "approve"]]):
     default_role = p.get("default_access") or "read"
     for account, role in roles.items():
-        if not c.execute(
-            "SELECT id FROM accounts WHERE id=%s AND org=%s AND enabled FOR SHARE",
+        member = c.execute(
+            "SELECT id, org_role FROM accounts WHERE id=%s AND org=%s AND enabled FOR SHARE",
             (account, org),
-        ).fetchone():
+        ).fetchone()
+        if not member:
             raise HTTPException(422, "请为本组织已启用的成员设置权限")
+        if member["org_role"] == "org_admin":
+            raise HTTPException(
+                422,
+                "组织管理员默认拥有本组织全部知识库的完整权限，无需单独调整；如需降权请先变更其组织管理员身份",
+            )
         if role == default_role:
             c.execute("DELETE FROM reviewers WHERE project=%s AND account=%s", (p["id"], account))
         else:
@@ -669,25 +659,26 @@ def admin_knowledge(org: UUID, id: UUID, u=Depends(admin)):
 
 @api.get("/api/projects")
 def projects(u=Depends(customer)):
+    is_oa = u.get("org_role") == "org_admin"
     with connect() as c:
         rows = c.execute(
             """SELECT p.id,p.org,p.remote,p.kind,p.display_name,p.default_access,p.byte_limit,p.cursor,
-                      coalesce(assignment.role, p.default_access) AS access,
-                      CASE WHEN assignment.role='approve' THEN p.current_run END AS current_run,
+                      CASE WHEN %s THEN 'approve' ELSE coalesce(assignment.role, p.default_access) END AS access,
+                      CASE WHEN (%s OR assignment.role='approve') THEN p.current_run END AS current_run,
                       p.head,
-                      (assignment.role IS NOT DISTINCT FROM 'approve') AS can_approve,
+                      (%s OR assignment.role IS NOT DISTINCT FROM 'approve') AS can_approve,
                       (SELECT id FROM runs
-                        WHERE assignment.role='approve' AND project=p.id AND kind='analysis'
+                        WHERE (%s OR assignment.role='approve') AND project=p.id AND kind='analysis'
                           AND status IN ('running','queued','applying')
                         ORDER BY created DESC LIMIT 1) AS active_run,
-                      CASE WHEN r.status='ready' AND assignment.role='approve'
+                      CASE WHEN r.status='ready' AND (%s OR assignment.role='approve')
                            THEN COALESCE(jsonb_array_length(r.suggestions), 0) ELSE 0 END AS pending
                FROM projects p
                LEFT JOIN runs r ON r.id=p.current_run
                LEFT JOIN reviewers assignment ON assignment.project=p.id AND assignment.account=%s
-               WHERE p.org=%s AND coalesce(assignment.role, p.default_access) <> 'none'
+               WHERE p.org=%s AND (%s OR coalesce(assignment.role, p.default_access) <> 'none')
                ORDER BY pending DESC, (p.remote='@environment') DESC, (p.kind='shared') DESC, p.remote""",
-            (u["id"], u["org"]),
+            (is_oa, is_oa, is_oa, is_oa, is_oa, u["id"], u["org"], is_oa),
         ).fetchall()
         result = []
         for row in rows:
@@ -1004,16 +995,17 @@ def gateway_knowledge_manifests(
         if norm not in normalized_repos:
             normalized_repos.append(norm)
 
+    is_oa = u.get("org_role") == "org_admin"
     with connect() as c:
         rows = c.execute(
             """SELECT p.id, p.remote, p.kind, p.display_name, p.head
                  FROM projects p
                  LEFT JOIN reviewers r ON r.project=p.id AND r.account=%s
                 WHERE p.org=%s
-                  AND coalesce(r.role, p.default_access) <> 'none'
+                  AND (%s OR coalesce(r.role, p.default_access) <> 'none')
                   AND (p.kind='shared' OR p.remote = ANY(%s))
                 ORDER BY (p.remote='@environment') DESC, (p.kind='shared') DESC, p.remote""",
-            (u["id"], u["org"], normalized_repos),
+            (u["id"], u["org"], is_oa, normalized_repos),
         ).fetchall()
 
     libraries = []
@@ -1136,10 +1128,12 @@ def get_write_grant(id: UUID, u=Depends(customer)):
         grant = active_write_grant(c, id)
         in_progress = active_approval_run(c, id) if not is_global_remote(p["remote"]) else None
         members = c.execute(
-            """SELECT a.id, a.email, coalesce(r.role, %s) AS access
+            """SELECT a.id, a.email,
+                      CASE WHEN a.org_role = 'org_admin' THEN 'approve' ELSE coalesce(r.role, %s) END AS access
                FROM accounts a
                LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
-               WHERE a.org=%s AND a.enabled AND coalesce(r.role, %s) <> 'none'
+               WHERE a.org=%s AND a.enabled
+                 AND (a.org_role = 'org_admin' OR coalesce(r.role, %s) <> 'none')
                ORDER BY (a.id=%s) DESC, a.email""",
             (p["default_access"], id, p["org"], p["default_access"], u["id"]),
         ).fetchall()
@@ -1169,7 +1163,8 @@ def create_write_grant(id: UUID, body: TemporaryWriteGrantRequest, u=Depends(cus
                 "当前已有生效中的临时写入授权，请先撤销后再重新申请",
             )
         member = c.execute(
-            """SELECT a.id, a.email, a.enabled, coalesce(r.role, %s) AS access
+            """SELECT a.id, a.email, a.enabled,
+                      CASE WHEN a.org_role = 'org_admin' THEN 'approve' ELSE coalesce(r.role, %s) END AS access
                FROM accounts a
                LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
                WHERE a.id=%s AND a.org=%s FOR SHARE OF a""",
@@ -1699,7 +1694,7 @@ def org_overview(u=Depends(org_admin)):
             (u["org"],),
         ).fetchall()
         libs = c.execute(
-            """SELECT p.id, p.org, p.remote, p.kind, p.display_name, p.default_access, p.byte_limit, p.head,
+            """SELECT p.id, p.org, p.remote, p.kind, p.display_name, p.default_access, p.byte_limit, p.cursor, p.head,
                       ARRAY(SELECT account FROM reviewers WHERE project=p.id AND role='approve') AS reviewers,
                       COALESCE((SELECT jsonb_object_agg(account,role) FROM reviewers WHERE project=p.id),'{}'::jsonb) AS roles
                  FROM projects p
@@ -1712,6 +1707,7 @@ def org_overview(u=Depends(org_admin)):
             is_global = is_global_remote(row["remote"]) or row["kind"] == "shared"
             docs = files_at(row["id"], row["head"])
             grant = active_write_grant(c, row["id"])
+            stats = {"events": 0, "sessions": 0} if is_global else pending_trace_stats(c, row)
             enriched_libs.append(
                 {
                     "id": row["id"],
@@ -1724,6 +1720,8 @@ def org_overview(u=Depends(org_admin)):
                     "bytes": active_knowledge_bytes(docs, is_global=is_global),
                     "active_count": len(active_docs(docs, is_global=is_global)),
                     "archive_count": 0 if is_global else len(archive_docs(docs)),
+                    "pending_events": stats["events"],
+                    "pending_sessions": stats["sessions"],
                     "reviewers": row["reviewers"],
                     "roles": row["roles"],
                     "active_grant": grant,
@@ -1839,7 +1837,6 @@ def org_set_account_role(account: UUID, body: OrgRoleChange, u=Depends(org_admin
                 "UPDATE accounts SET org_role='org_admin' WHERE id=%s",
                 (account,),
             )
-            _grant_env_approve_if_org_admin(c, u["org"], account)
             return {"id": target["id"], "email": target["email"], "org_role": "org_admin"}
 
         # Demoting org_admin -> member: self-resign only, and never the last enabled org_admin
@@ -1953,11 +1950,15 @@ def org_update_library(id: UUID, body: UpdateLibrary, u=Depends(org_admin)):
                 (id, default_access),
             )
             if default_access == "none":
-                # Revoke active write grants held by users who no longer have explicit read/approve
+                # Revoke active write grants held by non-org-admin users who no longer have explicit read/approve
                 c.execute(
                     """UPDATE knowledge_write_grants g
                           SET revoked_at=now()
                         WHERE g.project=%s AND g.revoked_at IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM accounts a
+                               WHERE a.id=g.account AND a.org_role='org_admin' AND a.enabled
+                          )
                           AND NOT EXISTS (
                               SELECT 1 FROM reviewers r
                                WHERE r.project=g.project AND r.account=g.account AND r.role IN ('read','approve')

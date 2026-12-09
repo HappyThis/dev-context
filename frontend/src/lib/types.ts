@@ -53,6 +53,8 @@ export interface AdminLibrary {
   limit: number | null;
   active_count?: number;
   archive_count?: number;
+  pending_events?: number;
+  pending_sessions?: number;
   active_grant?: WriteGrant | null;
   deletable?: boolean;
 }

@@ -36,9 +36,10 @@ export function AccessModal({ orgId, library, users, onClose, onSaved, onSaveRol
 
   const defaultRole: AccessRole = library.default_access || "read";
   const roleOf = (id: string): AccessRole => library.roles[id] || defaultRole;
+  const isEditableMember = (u: OrgAccount) => u.enabled && u.org_role !== "org_admin";
   const start = page * PAGE_SIZE;
   const pageItems = matches.slice(start, start + PAGE_SIZE);
-  const pageEnabledIds = pageItems.filter((u) => u.enabled).map((u) => u.id);
+  const pageEnabledIds = pageItems.filter(isEditableMember).map((u) => u.id);
   const allPageEnabledSelected =
     pageEnabledIds.length > 0 && pageEnabledIds.every((id) => selectedIds.has(id));
   const selectedUsers = users.filter((u) => selectedIds.has(u.id));
@@ -197,28 +198,44 @@ export function AccessModal({ orgId, library, users, onClose, onSaved, onSaveRol
             <div className="max-h-[290px] divide-y divide-[var(--dc-line)] overflow-y-auto">
               {pageItems.length ? (
                 pageItems.map((user) => {
+                  const isOrgAdmin = user.org_role === "org_admin";
+                  const editable = isEditableMember(user);
                   const checked = selectedIds.has(user.id);
                   return (
                     <label
                       key={user.id}
-                      title={user.enabled ? undefined : "该账号已停用，启用后才可调整权限"}
+                      title={
+                        isOrgAdmin
+                          ? "组织管理员默认拥有本组织全部知识库的准入审批权限"
+                          : user.enabled
+                            ? undefined
+                            : "该账号已停用，启用后才可调整权限"
+                      }
                       className={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5 px-3 py-2.5 transition-colors ${
-                        user.enabled ? "cursor-pointer hover:bg-[var(--dc-surface-subtle)]" : "cursor-not-allowed opacity-55"
+                        editable ? "cursor-pointer hover:bg-[var(--dc-surface-subtle)]" : "cursor-not-allowed opacity-65"
                       } ${checked ? "bg-[var(--dc-accent-wash)]/70" : ""}`}
                     >
                       <input
                         type="checkbox"
                         aria-label={user.email}
                         checked={checked}
-                        disabled={!user.enabled}
+                        disabled={!editable}
                         onChange={() => toggleMember(user.id)}
                         className="h-4 w-4 accent-[var(--dc-accent)]"
                       />
                       <span className="truncate font-mono text-[12.5px] text-[var(--dc-ink)]" title={user.email}>
                         {user.email}
                       </span>
-                      <span className="text-[12px] text-[var(--dc-muted)]">
-                        {user.enabled ? ACCESS_LABELS[roleOf(user.id)] : "已停用"}
+                      <span
+                        className={`text-[12px] ${
+                          isOrgAdmin ? "font-medium text-[var(--dc-accent)]" : "text-[var(--dc-muted)]"
+                        }`}
+                      >
+                        {!user.enabled
+                          ? "已停用"
+                          : isOrgAdmin
+                            ? "组织管理员（全权限）"
+                            : ACCESS_LABELS[roleOf(user.id)]}
                       </span>
                     </label>
                   );

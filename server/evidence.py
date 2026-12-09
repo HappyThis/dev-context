@@ -212,9 +212,12 @@ class Evidence:
     def require_access(self, db):
         actor = self.run["actor"]
         if actor is not None and not db.execute(
-            """SELECT 1 FROM accounts a JOIN reviewers r ON r.account=a.id
-               WHERE a.id=%s AND a.org=%s AND a.enabled AND r.project=%s AND r.role='approve'""",
-            (actor, self.org, self.project),
+            """SELECT 1
+                 FROM accounts a
+                 LEFT JOIN reviewers r ON r.account=a.id AND r.project=%s
+                WHERE a.id=%s AND a.org=%s AND a.enabled
+                  AND (a.org_role='org_admin' OR r.role='approve')""",
+            (self.project, actor, self.org),
         ).fetchone():
             raise AccessRevoked("项目准入审批权限已撤销")
 
@@ -243,10 +246,13 @@ class Evidence:
             raise ValueError("组织共享知识库不存在")
         if self.run["actor"] is not None:
             grant = db.execute(
-                "SELECT role FROM reviewers WHERE project=%s AND account=%s",
-                (self.company["id"], self.run["actor"]),
+                """SELECT CASE WHEN a.org_role='org_admin' THEN 'approve' ELSE coalesce(r.role, %s) END AS role
+                     FROM accounts a
+                     LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
+                    WHERE a.id=%s AND a.org=%s""",
+                (self.company.get("default_access", "read"), self.company["id"], self.run["actor"], self.org),
             ).fetchone()
-            role = grant["role"] if grant else self.company.get("default_access", "read")
+            role = grant["role"] if grant else "none"
             if role == "none" or (
                 (historical or revision not in (None, self.company["head"]))
                 and role == "read"
