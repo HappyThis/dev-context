@@ -1,0 +1,87 @@
+name: Build release draft
+on:
+  push:
+    tags: ['client-v*', 'plugin-v*']
+
+permissions:
+  contents: read
+
+env:
+  DEVCONTEXT_UPDATE_PUBLIC_KEY: ${{ vars.DEVCONTEXT_UPDATE_PUBLIC_KEY }}
+
+jobs:
+  client:
+    if: startsWith(github.ref_name, 'client-v')
+    strategy:
+      matrix:
+        include:
+          - { runner: windows-2022, target: windows-x86_64 }
+          - { runner: macos-15, target: darwin-aarch64 }
+          - { runner: macos-15-intel, target: darwin-x86_64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python scripts/release.py validate
+      - run: rustup update stable
+      - run: python scripts/build_desktop.py
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - run: python scripts/release.py collect --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/release/
+          if-no-files-found: error
+
+  plugin:
+    if: startsWith(github.ref_name, 'plugin-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: package
+        run: python3 scripts/release.py plugin
+      - run: npx --yes --package=@tauri-apps/cli@2.13.0 tauri signer sign --app-version "${{ steps.package.outputs.version }}" dist/release/devcontext.zip
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: dist/release/
+          if-no-files-found: error
+
+  draft:
+    needs: [client, plugin]
+    if: >-
+      always() && !cancelled() &&
+      ((needs.client.result == 'success' && needs.plugin.result == 'skipped') ||
+       (needs.plugin.result == 'success' && needs.client.result == 'skipped'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release/
+          merge-multiple: true
+      - run: python3 scripts/release.py finish
+      - run: gh release create "$GITHUB_REF_NAME" dist/release/* --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

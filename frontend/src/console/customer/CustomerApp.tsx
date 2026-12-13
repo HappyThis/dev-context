@@ -53,8 +53,11 @@ interface CustomerAppProps {
   onRefreshAccount?: () => Promise<void>;
 }
 
-const INSTALL_PROMPT =
-  "请从 https://github.com/HappyThis/dev-context 获取 DevContext，核对官方 Release；如未发布适合本机的安装包，请按 README 从源码构建 Gateway。用 scripts/install_plugin.py 安装 Codex 插件，启动 Gateway，让我在浏览器核对设备码并授权，然后验证 MCP 与 Hooks。";
+const INSTALL_PROMPT = `请从 https://github.com/HappyThis/dev-context/releases 获取最高正式版本 client-v 的本机安装包，
+安装 DevContext 客户端，将 DEVCONTEXT_API 设为 ${location.origin} 并启动客户端。
+通过配套 Gateway 的 check-updates <客户端版本号> 和 update-plugin <插件版本号> 命令安装最新正式版 Codex 插件并验证版本。
+如果尚未发布，请按仓库 README 从源码构建并用 scripts/install_plugin.py 安装。
+让我核对设备码、授权并检查 /hooks，提醒我重启 Codex。`;
 
 export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerAppProps) {
   const parts = useHashParts();

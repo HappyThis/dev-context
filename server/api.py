@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import secrets
@@ -11,7 +12,8 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, BaseModel, Field, StrictBool
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool, ValidationError
+from . import releases
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
@@ -1029,6 +1031,23 @@ def gateway_knowledge_manifests(
     return {"libraries": libraries}
 
 
+@api.get("/api/knowledge/context")
+def session_context(repository: list[str] = Query(default=[]), u=Depends(customer)):
+    parts = []
+    for lib in gateway_knowledge_manifests(repository, u)["libraries"]:
+        if not lib["formatted"].strip():
+            continue
+        repo, name = lib["repository"], lib["display_name"].strip()
+        heading = f"{name} ({repo})" if name and name != repo else repo
+        parts.append(f"### {heading}\n{lib['formatted']}")
+    if not parts:
+        return {}
+    header = ("DevContext 常用知识清单（按需调用 `read_knowledge` 读取全文，参数 `project` 填括号内或标题中的知识库标识；"
+              "若需项目历史/低频背景请调用 `search_archive` 检索归档区）：")
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                   "additionalContext": "\n\n".join([header, *parts])}}
+
+
 @api.get("/api/knowledge/files")
 def gateway_knowledge_files(
     repository: str | None = None,
@@ -1202,6 +1221,88 @@ class KnowledgeWrite(BaseModel):
     markdown: str | None = Field(default=None, max_length=262144)
     reason: str = Field(default="", max_length=300)
     baseline: str | None = None
+
+
+MCP_TOOLS = json.loads((ROOT / "server/mcp_tools.json").read_text(encoding="utf-8"))
+MCP_REVISION = hashlib.sha256(json.dumps(MCP_TOOLS, sort_keys=True).encode()).hexdigest()
+
+
+@api.get("/api/mcp/tools")
+def list_tools():
+    # Tool descriptions are public so Codex can discover tools before device login.
+    return {"tools": MCP_TOOLS, "revision": MCP_REVISION}
+
+
+class ReadArgs(BaseModel):
+    project: str
+    path: str | None = None
+
+
+class SearchArgs(BaseModel):
+    project: str
+    query: str
+    category: str | None = None
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class ToolCall(BaseModel):
+    name: str
+    arguments: dict = Field(default_factory=dict)
+
+
+@api.post("/api/mcp/call")
+def call_tool(body: ToolCall, u=Depends(customer)):
+    try:
+        if body.name == "write_knowledge":
+            return write_knowledge(KnowledgeWrite.model_validate(body.arguments), u)
+        if body.name == "read_knowledge":
+            return gateway_knowledge_files(**ReadArgs.model_validate(body.arguments).model_dump(), u=u)
+        if body.name == "search_archive":
+            return gateway_archive_search(**SearchArgs.model_validate(body.arguments).model_dump(), u=u)
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors(include_input=False, include_url=False)) from exc
+    raise HTTPException(404, "Unknown tool")
+
+
+@api.get("/api/releases")
+def release_catalog():
+    return {**releases.catalog(), "mcp_revision": MCP_REVISION}
+
+
+class VersionReport(BaseModel):
+    client: str = Field(pattern=rf"^{releases.VERSION}$")
+    plugin: str | None = Field(default=None, pattern=rf"^{releases.VERSION}$")
+    plugin_known: StrictBool = True
+    platform: Literal["windows-x86_64", "darwin-aarch64", "darwin-x86_64", "linux-x86_64"]
+
+
+@api.post("/api/versions")
+def report_versions(body: VersionReport, u=Depends(customer)):
+    with connect() as c:
+        c.execute("""INSERT INTO account_versions(account,client,plugin,plugin_known,platform)
+                     VALUES(%s,%s,%s,%s,%s) ON CONFLICT(account) DO UPDATE
+                     SET client=excluded.client,plugin=excluded.plugin,plugin_known=excluded.plugin_known,
+                         platform=excluded.platform,reported_at=now()""",
+                  (u["id"], body.client, body.plugin, body.plugin_known, body.platform))
+    return {"ok": True}
+
+
+def version_overview(org):
+    with connect() as c:
+        rows = c.execute("""SELECT a.email,v.client,v.plugin,v.plugin_known,v.platform,v.reported_at
+                            FROM accounts a LEFT JOIN account_versions v ON v.account=a.id
+                            WHERE a.org=%s AND a.enabled ORDER BY a.email""", (org,)).fetchall()
+    return {"accounts": rows, "latest": releases.catalog()}
+
+
+@api.get("/api/orgs/{org}/versions")
+def admin_versions(org: UUID, u=Depends(admin)):
+    return version_overview(org)
+
+
+@api.get("/api/org/versions")
+def org_versions(u=Depends(org_admin)):
+    return version_overview(u["org"])
 
 
 @api.post("/api/knowledge/write")

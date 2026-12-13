@@ -217,3 +217,38 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
             assert client.post("/api/knowledge/write", json=write).status_code == 403
         finally:
             browser.close()
+
+
+def test_version_overview(console_url, client, monkeypatch):
+    from server import releases
+
+    monkeypatch.setattr(releases, "catalog", lambda: {
+        "client": {"version": "0.10.0"}, "plugin": {"version": "2.2.0"}, "stale": False,
+    })
+    admin = {"email": "admin@localhost", "password": os.environ["DEVCONTEXT_ADMIN_PASSWORD"]}
+    client.post("/api/login", json=admin).raise_for_status()
+    org = client.post("/api/orgs", json={"name": "更新测试"}).json()["id"]
+    member = client.post(f"/api/orgs/{org}/accounts", json={
+        "email": "owner@example.test", "org_role":"org_admin",
+    }).json()
+    client.post(f"/api/orgs/{org}/accounts", json={"email":"unknown@example.test"}).raise_for_status()
+    client.post("/api/login", json={"email": member["email"], "password":member["initial_password"]}).raise_for_status()
+    client.post("/api/versions", json={"client":"0.9.0", "plugin":"2.2.0", "platform":"windows-x86_64"}).raise_for_status()
+    with pw.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.getenv("DEVCONTEXT_TEST_CHROMIUM"))
+        try:
+            page = browser.new_page()
+            for url, email, password in [
+                ("/admin/", admin["email"], admin["password"]),
+                ("/user/#org", member["email"], member["initial_password"]),
+            ]:
+                login(page, console_url + url, email, password)
+                page.get_by_role("button", name="客户端与插件版本").click(timeout=6000)
+                region = page.get_by_role("region", name="版本统计")
+                pw.expect(region).to_contain_text("1/2 人已上报")
+                pw.expect(region).to_contain_text("待更新 1 人")
+                region.get_by_label("只看待更新").check()
+                pw.expect(region).to_contain_text(member["email"])
+                pw.expect(region).not_to_contain_text("unknown@example.test")
+        finally:
+            browser.close()

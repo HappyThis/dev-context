@@ -1,3 +1,4 @@
+import { useUpdates } from "./Updates";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity,
@@ -243,11 +244,7 @@ function GatewayInner() {
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
 
-  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
-  const [updateMessage, setUpdateMessage] = useState("");
-  const [updateBusy, setUpdateBusy] = useState(false);
-  const updateResetTimerRef = useRef<number | null>(null);
-
+  const updates = useUpdates(status?.email);
   useEffect(() => {
     document.body.classList.add("dc-desktop");
     if (isDesktop && !isMac) {
@@ -445,55 +442,6 @@ function GatewayInner() {
     window.open(workspaceUrl, "_blank", "noopener,noreferrer");
   }
 
-  useEffect(() => {
-    return () => {
-      if (updateResetTimerRef.current !== null) {
-        window.clearTimeout(updateResetTimerRef.current);
-      }
-    };
-  }, []);
-
-  async function handleUpdateClick() {
-    if (!native || updateBusy) return;
-    if (updateResetTimerRef.current !== null) {
-      window.clearTimeout(updateResetTimerRef.current);
-      updateResetTimerRef.current = null;
-    }
-    setUpdateBusy(true);
-    try {
-      if (updateVersion) {
-        setUpdateMessage("正在更新…");
-        await native.invoke("install_update", { version: updateVersion });
-      } else {
-        setUpdateMessage("检查中…");
-        const found = await native.invoke<string | null>("check_update");
-        if (found) {
-          setUpdateVersion(found);
-          setUpdateMessage(`更新至 ${found}`);
-          notify(`发现新版本 ${found}`, "success");
-        } else {
-          setUpdateVersion(null);
-          setUpdateMessage("已是最新");
-          notify("当前已是最新版本", "success");
-          updateResetTimerRef.current = window.setTimeout(() => {
-            setUpdateMessage("");
-            updateResetTimerRef.current = null;
-          }, 2500);
-        }
-      }
-    } catch {
-      setUpdateVersion(null);
-      setUpdateMessage("暂无更新");
-      notify("暂未发现可用更新");
-      updateResetTimerRef.current = window.setTimeout(() => {
-        setUpdateMessage("");
-        updateResetTimerRef.current = null;
-      }, 2500);
-    } finally {
-      setUpdateBusy(false);
-    }
-  }
-
   async function copyText(text: string, onDone: (v: boolean) => void, message: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -551,6 +499,7 @@ function GatewayInner() {
       <DesktopShell isDesktop={isDesktop} isMac={isMac} theme={theme}>
         <WindowChromeBar {...chromeProps} />
 
+        {updates.dialog}
         <main className="flex flex-1 flex-col items-center px-6 pt-[42px] pb-4">
           <div className="w-full max-w-[356px]">
             <div className="mb-5 flex flex-col items-center text-center">
@@ -772,16 +721,16 @@ function GatewayInner() {
                 offlineError || status?.backend_unavailable ? "bg-amber-500" : "bg-emerald-500"
               }`}
             />
-            <span>{offlineError ? "本地服务重连中" : "v0.1.0"}</span>
+            <span>{offlineError ? "本地服务重连中" : updates.version}</span>
           </span>
           {isDesktop && (
             <button
               type="button"
-              disabled={updateBusy}
-              onClick={() => void handleUpdateClick()}
+              disabled={updates.busy}
+              onClick={() => updates.show()}
               className="rounded-[4px] px-1.5 py-0.5 text-[11px] text-[var(--dc-muted)] hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] disabled:opacity-50 cursor-pointer"
             >
-              {updateMessage || (updateVersion ? "更新并重启" : "检查更新")}
+              {updates.label}
             </button>
           )}
         </footer>
@@ -792,6 +741,7 @@ function GatewayInner() {
   // 已登录态：极简原生 macOS 左右分栏结构（左浅灰导航与账号，右纯白主工作区）
   return (
     <DesktopShell isDesktop={isDesktop} isMac={isMac} theme={theme}>
+      {updates.dialog}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 左侧栏：顶部留白给交通灯（零多余 DevContext），上方导航，底部独立账号菜单 */}
         <aside className="flex w-[228px] shrink-0 flex-col border-r border-[var(--dc-line-subtle)] bg-[var(--dc-paper)]">
@@ -841,6 +791,11 @@ function GatewayInner() {
 
           <div className="flex-1" />
 
+          {updates.remind && (
+            <button onClick={updates.show} className="mx-3 mb-2 flex items-center gap-2 rounded-lg bg-[var(--dc-wash)] px-3 py-2 text-xs font-medium text-[var(--dc-ink)]">
+              <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />{updates.label}
+            </button>
+          )}
           {/* 底部独立账号区 */}
           <div ref={accountMenuRef} className="relative border-t border-[var(--dc-line-subtle)] p-2.5">
             <button
@@ -895,15 +850,15 @@ function GatewayInner() {
                   <button
                     type="button"
                     role="menuitem"
-                    disabled={updateBusy}
+                    disabled={updates.busy}
                     onClick={() => {
                       setAccountMenuOpen(false);
-                      void handleUpdateClick();
+                      updates.show();
                     }}
                     className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] text-[var(--dc-ink-secondary)] transition-colors hover:bg-[var(--dc-wash)] hover:text-[var(--dc-ink)] disabled:opacity-50 cursor-pointer"
                   >
-                    <span>{updateMessage || (updateVersion ? "更新并重启" : "检查更新")}</span>
-                    <span className="font-mono text-[10.5px] text-[var(--dc-faint)]">v0.1.0</span>
+                    <span>{updates.label}</span>
+                    <span className="font-mono text-[10.5px] text-[var(--dc-faint)]">{updates.version}</span>
                   </button>
                 )}
                 <div className="my-1 h-px bg-[var(--dc-line-subtle)]" />
@@ -1096,14 +1051,14 @@ function GatewayInner() {
                     <div className="flex items-center justify-between gap-3 px-4 py-2.5">
                       <span className="text-[var(--dc-muted)]">客户端版本</span>
                       <div className="flex items-center gap-2.5">
-                        <span className="font-mono text-[11.5px] text-[var(--dc-muted)]">v0.1.0</span>
+                        <span className="font-mono text-[11.5px] text-[var(--dc-muted)]">{updates.version}</span>
                         <button
                           type="button"
-                          disabled={updateBusy}
-                          onClick={() => void handleUpdateClick()}
+                          disabled={updates.busy}
+                          onClick={() => updates.show()}
                           className="dc-win-btn px-2 py-0.5 text-[11.5px] font-medium disabled:opacity-50 cursor-pointer"
                         >
-                          {updateMessage || (updateVersion ? "更新并重启" : "检查更新")}
+                          {updates.label}
                         </button>
                       </div>
                     </div>

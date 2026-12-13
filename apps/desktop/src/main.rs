@@ -207,11 +207,7 @@ fn reopen_authorization(page: State<'_, AuthorizationPage>) -> Result<(), String
 }
 
 #[tauri::command]
-async fn login(
-    http: State<'_, LocalHttp>,
-    email: String,
-    password: String,
-) -> Result<(), String> {
+async fn login(http: State<'_, LocalHttp>, email: String, password: String) -> Result<(), String> {
     http.0
         .post(endpoint("login"))
         .json(&serde_json::json!({ "email": email, "password": password }))
@@ -277,28 +273,50 @@ fn hide_window(window: tauri::Window) -> Result<(), String> {
     window.hide().map_err(|e| e.to_string())
 }
 
-fn updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
-    let key =
-        option_env!("DEVCONTEXT_UPDATE_PUBLIC_KEY").ok_or("此本地构建尚未配置签名更新渠道")?;
-    app.updater_builder()
-        .pubkey(key)
-        .endpoints(vec![
-            "https://github.com/HappyThis/dev-context/releases/latest/download/latest.json"
-                .parse()
-                .unwrap(),
-        ])
+fn updater(app: &tauri::AppHandle, version: &str) -> Result<tauri_plugin_updater::Updater, String> {
+    let next = semver::Version::parse(version).map_err(|_| "无效的更新版本")?;
+    if !next.pre.is_empty() || !next.build.is_empty() || next <= app.package_info().version {
+        return Err("客户端版本无效或已更新".into());
+    }
+    let mut builder = app.updater_builder();
+    if let Some(key) = option_env!("DEVCONTEXT_UPDATE_PUBLIC_KEY").filter(|key| !key.is_empty()) {
+        builder = builder.pubkey(key);
+    }
+    builder
+        .endpoints(vec![format!(
+            "https://github.com/HappyThis/dev-context/releases/download/client-v{next}/latest.json"
+        )
+        .parse()
+        .unwrap()])
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())
 }
 
+async fn gateway_task(task: &'static str, version: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = gateway_command()
+            .map_err(|e| e.to_string())?
+            .args([task, &version])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
-async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    Ok(updater(&app)?
-        .check()
-        .await
-        .map_err(|e| e.to_string())?
-        .map(|u| u.version))
+async fn check_update(app: tauri::AppHandle) -> Result<Value, String> {
+    gateway_task("check-updates", app.package_info().version.to_string()).await
+}
+
+#[tauri::command]
+async fn install_plugin(version: String) -> Result<Value, String> {
+    gateway_task("update-plugin", version).await
 }
 
 #[tauri::command]
@@ -307,7 +325,7 @@ async fn install_update(
     service: State<'_, Service>,
     version: String,
 ) -> Result<(), String> {
-    let update = updater(&app)?
+    let update = updater(&app, &version)?
         .check()
         .await
         .map_err(|e| e.to_string())?
@@ -464,6 +482,7 @@ fn main() {
             toggle_maximize,
             hide_window,
             check_update,
+            install_plugin,
             install_update
         ])
         .build(tauri::generate_context!())

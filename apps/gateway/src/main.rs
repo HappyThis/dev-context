@@ -1,7 +1,7 @@
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::Html,
+    response::{Html, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
@@ -17,6 +17,8 @@ use std::{
 };
 use url::Url;
 use uuid::Uuid;
+
+mod plugin;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -95,8 +97,10 @@ fn migrate_queue(db: &mut Connection) -> Result<()> {
 }
 fn read_setting(c: &Connection, key: &str) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
-    Ok(c.query_row("SELECT v FROM settings WHERE k=?1", [key], |r| r.get(0))
-        .optional()?)
+    Ok(
+        c.query_row("SELECT v FROM settings WHERE k=?1", [key], |r| r.get(0))
+            .optional()?,
+    )
 }
 fn validate_backend(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -558,7 +562,7 @@ fn shrink_payload_body(payload: &mut Value) {
 }
 
 async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
-    ipc(&a, &h)?;
+    plugin::authenticate(&a, &h, "hook")?;
     let occurred_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(internal)?
@@ -601,8 +605,7 @@ async fn capture(State(a): State<App>, h: HeaderMap, Json(body): Json<Value>) ->
         "{:x}",
         Sha256::digest(json!([session, kind, facts]).to_string().as_bytes())
     );
-    let mut payload =
-        json!({"session_id":session,"event_id":key,"kind":kind,"remotes":remotes,"body":facts,"occurred_at":occurred_at});
+    let mut payload = json!({"session_id":session,"event_id":key,"kind":kind,"remotes":remotes,"body":facts,"occurred_at":occurred_at});
     if payload.to_string().len() > MAX_PAYLOAD_BYTES {
         shrink_payload_body(&mut payload);
     }
@@ -664,7 +667,10 @@ async fn flush(a: &App) -> Result<bool> {
                 | StatusCode::UNPROCESSABLE_ENTITY
         ) {
             // 不可恢复的客户端错误直接丢弃队头坏包，避免永久阻塞后续正常轨迹
-            eprintln!("DevContext flush: dropping unrecoverable event id={id} HTTP {}", r.status());
+            eprintln!(
+                "DevContext flush: dropping unrecoverable event id={id} HTTP {}",
+                r.status()
+            );
             a.db()?.execute("DELETE FROM queue WHERE id=?1", [id])?;
             return Ok(true);
         } else {
@@ -698,7 +704,10 @@ async fn knowledge_files(State(a): State<App>, h: HeaderMap, Json(body): Json<Va
     let status = r.status();
     a.check_auth_status(status, &token).map_err(internal)?;
     if !status.is_success() {
-        let detail = r.text().await.unwrap_or_else(|_| "knowledge read failed".into());
+        let detail = r
+            .text()
+            .await
+            .unwrap_or_else(|_| "knowledge read failed".into());
         return Err((status, detail));
     }
     Ok(Json(r.json().await.map_err(internal)?))
@@ -734,7 +743,10 @@ async fn archive_search(State(a): State<App>, h: HeaderMap, Json(body): Json<Val
     let status = r.status();
     a.check_auth_status(status, &token).map_err(internal)?;
     if !status.is_success() {
-        let detail = r.text().await.unwrap_or_else(|_| "archive search failed".into());
+        let detail = r
+            .text()
+            .await
+            .unwrap_or_else(|_| "archive search failed".into());
         return Err((status, detail));
     }
     Ok(Json(r.json().await.map_err(internal)?))
@@ -756,7 +768,10 @@ async fn knowledge_write(State(a): State<App>, h: HeaderMap, Json(body): Json<Va
     let status = r.status();
     a.check_auth_status(status, &token).map_err(internal)?;
     if !status.is_success() {
-        let detail = r.text().await.unwrap_or_else(|_| "knowledge write failed".into());
+        let detail = r
+            .text()
+            .await
+            .unwrap_or_else(|_| "knowledge write failed".into());
         return Err((status, detail));
     }
     Ok(Json(r.json().await.map_err(internal)?))
@@ -767,8 +782,12 @@ async fn shutdown(State(app): State<App>, h: HeaderMap) -> Response {
     Ok(Json(json!({"stopping":true})))
 }
 async fn context(State(app): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Response {
-    ipc(&app, &h)?;
-    Ok(Json(initial_context(&app, &body).await.map_err(internal)?))
+    plugin::authenticate(&app, &h, "hook")?;
+    Ok(Json(
+        initial_context(&app, &body)
+            .await
+            .unwrap_or_else(|_| json!({})),
+    ))
 }
 async fn initial_context(app: &App, body: &Value) -> Result<Value> {
     let Some((_, _, token)) = app.identity()? else {
@@ -785,7 +804,7 @@ async fn initial_context(app: &App, body: &Value) -> Result<Value> {
     let query: Vec<(&str, &str)> = repos.iter().map(|r| ("repository", r.as_str())).collect();
     let resp = match app
         .client
-        .get(format!("{}/api/knowledge/manifests", app.backend))
+        .get(format!("{}/api/knowledge/context", app.backend))
         .bearer_auth(&token)
         .query(&query)
         .send()
@@ -801,33 +820,91 @@ async fn initial_context(app: &App, body: &Value) -> Result<Value> {
     let Ok(payload) = resp.json::<Value>().await else {
         return Ok(json!({}));
     };
-    let mut parts = Vec::new();
-    if let Some(libraries) = payload["libraries"].as_array() {
-        for lib in libraries {
-            if let Some(formatted) = lib["formatted"].as_str().filter(|s| !s.trim().is_empty()) {
-                let repo = lib["repository"].as_str().unwrap_or("");
-                let display = lib["display_name"].as_str().unwrap_or("").trim();
-                let heading = if !display.is_empty() && display != repo {
-                    format!("{display} ({repo})")
-                } else {
-                    repo.to_owned()
-                };
-                parts.push(format!("### {heading}\n{formatted}"));
-            }
-        }
-    }
-    if parts.is_empty() {
-        Ok(json!({}))
-    } else {
-        let header = "DevContext 常用知识清单（按需调用 `read_knowledge` 读取全文，参数 `project` 填括号内或标题中的知识库标识；若需项目历史/低频背景请调用 `search_archive` 检索归档区）：";
-        Ok(json!({
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": format!("{header}\n\n{}", parts.join("\n\n"))
-            }
-        }))
-    }
+    Ok(payload)
 }
+
+async fn http_mcp(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(req): Json<Value>,
+) -> std::result::Result<axum::response::Response, (StatusCode, String)> {
+    plugin::authenticate(&a, &h, "mcp")?;
+    if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"jsonrpc":"2.0","id":null,
+            "error":{"code":-32600,"message":"Invalid request"}})),
+        )
+            .into_response());
+    }
+    if req.get("id").is_none() {
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    Ok(Json(rpc(&a, &req).await).into_response())
+}
+
+async fn rpc(a: &App, req: &Value) -> Value {
+    let id = &req["id"];
+    let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+    let result = match req["method"].as_str() {
+        Some("initialize") => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},
+            "serverInfo":{"name":"devcontext","version":env!("CARGO_PKG_VERSION")}}),
+        Some("ping") => json!({}),
+        Some("tools/list") => match fetch_tools(a).await {
+            Ok(v) => v,
+            Err(_) => {
+                return error(
+                    -32603,
+                    "DevContext 工具清单暂不可用，请检查服务连接后重启 Codex",
+                )
+            }
+        },
+        Some("tools/call") => match invoke_tool(a, &req["params"]).await {
+            Ok(text) => json!({"content":[{"type":"text","text":text}]}),
+            Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
+        },
+        _ => return error(-32601, "Unknown method"),
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
+async fn fetch_tools(a: &App) -> Result<Value> {
+    let data: Value = a
+        .client
+        .get(format!("{}/api/mcp/tools", a.backend))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let tools = data["tools"].as_array().ok_or("invalid tools")?;
+    if let Some(revision) = data["revision"].as_str() {
+        a.db()?.execute(
+            "INSERT OR REPLACE INTO settings VALUES(?1,?2)",
+            params![format!("tools:{}", a.backend), revision],
+        )?;
+    }
+    Ok(json!({"tools":tools}))
+}
+
+async fn invoke_tool(a: &App, params: &Value) -> Result<String> {
+    let (_, _, token) = a.identity()?.ok_or("请先登录 DevContext")?;
+    let response = a
+        .client
+        .post(format!("{}/api/mcp/call", a.backend))
+        .bearer_auth(&token)
+        .json(params)
+        .send()
+        .await?;
+    let status = response.status();
+    a.check_auth_status(status, &token)?;
+    let text = response.text().await?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {text}").into());
+    }
+    Ok(text)
+}
+
 async fn serve(a: App) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", a.port)).await?;
     let background = a.clone();
@@ -892,6 +969,7 @@ async fn serve(a: App) -> Result<()> {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/pair", post(pair))
+        .route("/mcp", post(http_mcp))
         .route("/context", post(context))
         .route("/shutdown", post(shutdown))
         .route("/capture", post(capture))
@@ -922,125 +1000,9 @@ async fn call(a: &App, path: &str, body: &Value) -> Result<Value> {
 async fn mcp(a: &App) -> Result<()> {
     for line in io::stdin().lock().lines() {
         let req: Value = serde_json::from_str(&line?)?;
-        let Some(id) = req.get("id") else { continue };
-        let result = match req["method"].as_str() {
-            Some("initialize") => {
-                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"devcontext","version":"2.0.0"}})
-            }
-            Some("tools/list") => {
-                json!({"tools":[
-                    {
-                        "name":"read_knowledge",
-                        "description":"Read one full knowledge document (active or archive/...) from a DevContext knowledge library, or omit path to list the active description manifest (path, name, description). Pure read-only tool; does not probe write permissions.",
-                        "inputSchema":{
-                            "type":"object",
-                            "properties":{
-                                "project":{
-                                    "type":"string",
-                                    "description":"Target knowledge library identifier: Git remote URL of a repository, or an '@<slug>' non-repo library (e.g. '@environment')."
-                                },
-                                "path":{
-                                    "type":"string",
-                                    "description":"Optional document path to read in full (e.g. 'runtime/trial-ops.md' or 'archive/runtime/old-ops.md'). Omit to list all active documents with name and description."
-                                }
-                            },
-                            "required":["project"]
-                        }
-                    },
-                    {
-                        "name":"write_knowledge",
-                        "description":"Write, update, delete, archive, or restore a knowledge document in DevContext. Call directly when the user asks to record or organize knowledge (no pre-flight permission check needed). All written Markdown MUST start with valid YAML Frontmatter (lowercase English slug 'name' + non-empty 'description' <= 500 chars) and contain zero plaintext secrets. If unauthorized (403) or over project budget (409), follow the returned guidance.",
-                        "inputSchema":{
-                            "type":"object",
-                            "properties":{
-                                "project":{
-                                    "type":"string",
-                                    "description":"Target knowledge library identifier: Git remote URL of a repository, or an '@<slug>' non-repo library (e.g. '@environment')."
-                                },
-                                "action":{
-                                    "type":"string",
-                                    "enum":["write","delete","archive","restore"],
-                                    "description":"Operation type: 'write' creates/updates a document; 'delete' permanently removes a wrong/obsolete document; 'archive' moves a low-frequency valid repo doc to archive/; 'restore' moves an archived repo doc back to active. ('archive' and 'restore' apply only to Git-bound libraries.)"
-                                },
-                                "path":{
-                                    "type":"string",
-                                    "description":"Target document path. For Git-bound libraries: single-level lowercase English path under domain/, decisions/, external/, or runtime/ (e.g. 'runtime/deploy.md'), or 'archive/<category>/<slug>.md' for restore/delete. For '@<slug>' non-repo libraries: lowercase English slug directory/filename ending in .md."
-                                },
-                                "markdown":{
-                                    "type":"string",
-                                    "description":"Full Markdown document required when action='write'. Must begin with '---\\nname: <english-slug>\\ndescription: <when to read & topic scope>\\n---\\n' followed by non-empty structured Markdown body."
-                                },
-                                "reason":{
-                                    "type":"string",
-                                    "description":"Concise reason for the change or archive operation (recommended for audit trail and required context for archiving)."
-                                },
-                                "baseline":{
-                                    "type":"string",
-                                    "description":"Optional Git head SHA for optimistic concurrency check."
-                                }
-                            },
-                            "required":["project","action","path"]
-                        }
-                    },
-                    {
-                        "name":"search_archive",
-                        "description":"Search the archived cold zone (archive/) of a Git-bound knowledge library by keywords and optional category. Use when investigating historical decisions, retired modules, or low-frequency facts absent from the SessionStart active manifest. Not available for '@<slug>' non-repo libraries.",
-                        "inputSchema":{
-                            "type":"object",
-                            "properties":{
-                                "project":{
-                                    "type":"string",
-                                    "description":"Git remote URL of the target Git-bound knowledge library ('@<slug>' non-repo libraries have no archive zone)."
-                                },
-                                "query":{
-                                    "type":"string",
-                                    "description":"Space-separated search keywords matched against archived doc name, description, path, archive reason, and body."
-                                },
-                                "category":{
-                                    "type":"string",
-                                    "enum":["domain","decisions","external","runtime"],
-                                    "description":"Optional filter restricting search to one of the 4 fixed project categories."
-                                },
-                                "limit":{
-                                    "type":"integer",
-                                    "minimum":1,
-                                    "maximum":50,
-                                    "default":10,
-                                    "description":"Maximum number of archived matches to return (1-50, default 10)."
-                                }
-                            },
-                            "required":["project","query"]
-                        }
-                    }
-                ]})
-            }
-            Some("tools/call") => {
-                let endpoint = match req["params"]["name"].as_str() {
-                    Some("read_knowledge") => Some("knowledge/files"),
-                    Some("write_knowledge") => Some("knowledge/write"),
-                    Some("search_archive") => Some("knowledge/archive/search"),
-                    _ => None,
-                };
-                match endpoint {
-                    Some(target) => match call(a, target, &req["params"]["arguments"]).await {
-                        Ok(v) => json!({"content":[{"type":"text","text":serde_json::to_string(&v)?}]}),
-                        Err(e) => {
-                            json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]})
-                        }
-                    },
-                    None => json!({"isError":true,"content":[{"type":"text","text":"Unknown tool"}]}),
-                }
-            }
-            Some("ping") => json!({}),
-            _ => {
-                println!(
-                    "{}",
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unknown method"}})
-                );
-                continue;
-            }
-        };
-        println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
+        if req.get("id").is_some() {
+            println!("{}", rpc(a, &req).await);
+        }
     }
     Ok(())
 }
@@ -1048,6 +1010,25 @@ async fn mcp(a: &App) -> Result<()> {
 async fn main() -> Result<()> {
     let a = app()?;
     match env::args().nth(1).as_deref() {
+        Some("install-plugin") => {
+            let path = PathBuf::from(env::args_os().nth(2).ok_or("missing plugin source")?);
+            println!("{}", plugin::install_local(&a, &path)?);
+            Ok(())
+        }
+        Some("check-updates") => {
+            println!(
+                "{}",
+                plugin::check(&a, &env::args().nth(2).ok_or("missing client version")?).await?
+            );
+            Ok(())
+        }
+        Some("update-plugin") => {
+            println!(
+                "{}",
+                plugin::update(&a, &env::args().nth(2).ok_or("missing version")?).await?
+            );
+            Ok(())
+        }
         Some("hook") => {
             let mut input = String::new();
             io::stdin().read_to_string(&mut input)?;
@@ -1071,7 +1052,10 @@ async fn main() -> Result<()> {
         }
         Some("mcp") => mcp(&a).await,
         Some("serve") | None => serve(a).await,
-        _ => Err("usage: devcontext-gateway [serve|hook|mcp]".into()),
+        _ => Err(
+            "usage: devcontext-gateway [serve|hook|mcp|install-plugin|check-updates|update-plugin]"
+                .into(),
+        ),
     }
 }
 
@@ -1093,7 +1077,11 @@ mod tests {
         db.execute("UPDATE activity SET captured=1", []).unwrap();
         migrate_queue(&mut db).unwrap();
         let occurred_at: u64 = db
-            .query_row("SELECT json_extract(payload,'$.occurred_at') FROM queue", [], |row| row.get(0))
+            .query_row(
+                "SELECT json_extract(payload,'$.occurred_at') FROM queue",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(occurred_at, 1700000000);
     }
@@ -1154,8 +1142,12 @@ mod tests {
         );
         // Env overrides compiled default and persists to settings
         assert_eq!(
-            resolve_backend(&db, Some("https://trial.example.com/".into()), Some("https://dc.example.com"))
-                .unwrap(),
+            resolve_backend(
+                &db,
+                Some("https://trial.example.com/".into()),
+                Some("https://dc.example.com")
+            )
+            .unwrap(),
             ("https://trial.example.com".into(), true)
         );
         // Subsequent launch without env reads persisted backend

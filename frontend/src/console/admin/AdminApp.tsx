@@ -1,3 +1,4 @@
+import { VersionOverview } from "../VersionOverview";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
@@ -52,6 +53,7 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
   const area = parts[0] || "orgs";
   const isLibraryView = area === "library";
 
+  const [versionsOpen, setVersionsOpen] = useState(false);
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [activeOrgId, setActiveOrgId] = useState<string>("");
   const [orgFilter, setOrgFilter] = useState("");
@@ -643,6 +645,15 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                   </section>
                 )}
 
+                {activeOrgId && (
+                  <div className="rounded-xl border border-[var(--dc-line)] bg-[var(--dc-surface)] px-5 py-3">
+                    <button aria-expanded={versionsOpen} className="flex w-full items-center justify-between text-[14px] font-semibold" onClick={() => setVersionsOpen(v => !v)}>
+                      客户端与插件版本
+                      <span className="text-xs font-normal text-[var(--dc-muted)]">{versionsOpen ? "收起" : "查看统计"}</span>
+                    </button>
+                    {versionsOpen && <div className="mt-4"><VersionOverview key={activeOrgId} org={activeOrgId} /></div>}
+                  </div>
+                )}
                 {/* 客户账号管理区 */}
                 <section className="space-y-3">
                   <div className="flex items-center justify-between gap-3">

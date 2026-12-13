@@ -182,6 +182,13 @@ def test_v2_two_stage_approval_diff_pins_archive_and_serial_lock(client, monkeyp
     assert manifest["items"][0]["path"] == "external/settlement-order-id.md"
     assert manifest["items"][0]["name"] == "settlement-order-id"
     assert "order_id" in manifest["formatted"]
+    context = cl.get("/api/knowledge/context", headers=user, params={"repository": remotes[0]}).json()
+    assert context["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert manifest["formatted"] in context["hookSpecificOutput"]["additionalContext"]
+    tool = cl.post("/api/mcp/call", headers=user, json={
+        "name":"read_knowledge", "arguments":{"project":remotes[0]},
+    })
+    assert tool.json()["items"][0]["path"] == manifest["items"][0]["path"]
 
     read_list = cl.get("/api/knowledge/files", headers=user, params={"project": remotes[0]}).json()
     assert "write_grant" not in read_list

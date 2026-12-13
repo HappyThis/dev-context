@@ -40,17 +40,10 @@ def binary():
     return binary
 
 
-def test_plugin_mcp_tools(binary, tmp_path):
-    result = subprocess.run(
-        [str(binary), "mcp"],
-        env={**os.environ, "DEVCONTEXT_GATEWAY_HOME": str(tmp_path)},
-        input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
-        capture_output=True,
-        encoding="utf-8",
-        timeout=15,
-        check=True,
-    )
-    schemas = {t["name"]: t["inputSchema"] for t in json.loads(result.stdout)["result"]["tools"]}
+def test_plugin_mcp_tools(client):
+    response = client.get("/api/mcp/tools")
+    response.raise_for_status()
+    schemas = {t["name"]: t["inputSchema"] for t in response.json()["tools"]}
     assert set(schemas) == {"read_knowledge", "write_knowledge", "search_archive"}
     assert all("project" in schema["required"] for schema in schemas.values())
     assert set(schemas["write_knowledge"]["properties"]["action"]["enum"]) == {
@@ -185,5 +178,136 @@ def test_offline_replay_and_multiroot(binary, tmp_path):
     finally:
         p.terminate()
         p.wait(timeout=5)
+        backend.shutdown()
+        backend.server_close()
+
+
+def test_codex_install_and_http_tools(binary, tmp_path):
+    import shutil
+
+    codex = shutil.which("codex.exe" if os.name == "nt" else "codex")
+    if not codex or not shutil.which("curl"):
+        pytest.skip("install Codex and curl to test the plugin")
+    port = available_port()
+    version = ["1"]
+    events, reports = [], []
+
+    class Backend(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, obj, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(obj).encode())
+
+        def do_GET(self):
+            if self.path == "/api/mcp/tools":
+                return self.reply({"revision": version[0], "tools": [{
+                    "name": "test_" + version[0], "description": "Test tool",
+                    "inputSchema": {"type":"object", "properties":{}, "required":[]},
+                }]})
+            if self.path == "/api/releases":
+                return self.reply({"client":{"version":"0.10.0"}, "plugin":{"version":"1.0.0"},
+                                   "mcp_revision":version[0], "stale":False})
+            if self.path.startswith("/api/knowledge/context"):
+                return self.reply({"hookSpecificOutput": {"hookEventName":"SessionStart",
+                                                           "additionalContext":"测试清单"}})
+            self.reply({})
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/login":
+                return self.reply({"email":"local@example.test","org":"test","token":"test-token"})
+            assert self.headers.get("Authorization") == "Bearer test-token"
+            if self.path == "/api/versions":
+                reports.append(data)
+            elif self.path == "/api/traces":
+                events.append(data)
+            elif self.path == "/api/mcp/call":
+                return self.reply({"called":data["name"]})
+            self.reply({"ok":True})
+
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    threading.Thread(target=backend.serve_forever, daemon=True).start()
+    home = tmp_path / "codex"
+    home.mkdir()
+    env = dict(os.environ, CODEX_HOME=str(home), DEVCONTEXT_CODEX=codex,
+               DEVCONTEXT_GATEWAY_HOME=str(tmp_path / "hook's space"),
+               DEVCONTEXT_DATA=str(tmp_path / "market"), DEVCONTEXT_PORT=str(port),
+               DEVCONTEXT_API=f"http://127.0.0.1:{backend.server_port}")
+    url = f"http://127.0.0.1:{port}"
+    project = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(["git", "-C", str(project), "remote", "add", "origin",
+                    "https://example.test/company/checkout.git"], check=True)
+
+    def run(*args):
+        return json.loads(subprocess.check_output([binary, *args], env=env, timeout=20))
+
+    proc = subprocess.Popen([binary, "serve"], env=env)
+    try:
+        wait_for(lambda: httpx.get(url + "/status").is_success)
+        source = Path("integrations/codex").resolve()
+        first = run("install-plugin", source)
+        assert first["hooks_changed"]
+        next_source = tmp_path / "plugin-update"
+        shutil.copytree(source, next_source)
+        manifest = next_source / ".codex-plugin/plugin.json"
+        data = json.loads(manifest.read_bytes())
+        data["version"] = "100.0.0"
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        second = run("install-plugin", next_source)
+        assert not second["hooks_changed"] and second["version"] == "100.0.0"
+        plugin = tmp_path / "market/marketplace/integrations/codex"
+        before = (plugin / ".mcp.json").read_bytes()
+        failed = subprocess.run([binary, "install-plugin", source],
+                                env={**env, "DEVCONTEXT_CODEX":str(tmp_path / "absent")},
+                                timeout=10, capture_output=True)
+        assert failed.returncode and (plugin / ".mcp.json").read_bytes() == before
+        mcp = json.loads(before)["mcpServers"]["devcontext"]
+        assert mcp["url"] == url + "/mcp"
+        headers = mcp["http_headers"]
+        def rpc(method, params=None):
+            r = httpx.post(mcp["url"], headers=headers,
+                           json={"jsonrpc":"2.0","id":1,"method":method,"params":params or {}})
+            r.raise_for_status()
+            return r.json()["result"]
+        assert httpx.post(mcp["url"], json={}).status_code == 403
+        assert httpx.post(url + "/shutdown", headers=headers, json={}).status_code == 403
+        assert httpx.post(mcp["url"], headers={**headers,"Origin":"https://example.test"}, json={}).status_code == 403
+        assert rpc("initialize")["capabilities"]["tools"] == {}
+        assert httpx.post(mcp["url"], headers=headers,
+                          json={"jsonrpc":"2.0","method":"notifications/initialized"}).status_code == 202
+        assert rpc("tools/list")["tools"][0]["name"] == "test_1"
+        assert rpc("tools/call", {"name":"test_1"})["isError"]
+        httpx.post(url + "/login", json={}).raise_for_status()
+        version[0] = "2"
+        state = run("check-updates", "0.2.0")
+        assert state["reported"] and reports[-1]["plugin"] == second["version"]
+        assert state["latest"]["client"]["available"] and not state["latest"]["plugin"]["available"]
+        assert state["restart"] and rpc("tools/list")["tools"][0]["name"] == "test_2"
+        assert not run("check-updates", "0.2.0")["restart"]
+        assert json.loads(rpc("tools/call", {"name":"test_2"})["content"][0]["text"]) == {"called":"test_2"}
+
+        hooks = json.loads((plugin / "hooks/hooks.json").read_bytes())["hooks"]
+        for name, groups in hooks.items():
+            hook = groups[0]["hooks"][0]
+            cmd = (["powershell.exe", "-NoProfile", "-Command", hook["commandWindows"]]
+                   if os.name == "nt" else ["sh", "-c", hook["command"]])
+            payload = {"hook_event_name": name, "session_id":"smoke", "cwd":str(project),
+                       "prompt":"测试\n第二行"}
+            output = subprocess.check_output(cmd, input=json.dumps(payload,ensure_ascii=False).encode(),
+                                             env=env,timeout=8)
+            if name == "SessionStart":
+                assert json.loads(output)["hookSpecificOutput"]["additionalContext"] == "测试清单"
+            else:
+                assert not output
+        wait_for(lambda: len(events)==3)
+        assert all(e["body"]["prompt"] == "测试\n第二行" for e in events)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
         backend.shutdown()
         backend.server_close()

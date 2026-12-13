@@ -5,8 +5,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "devcontext-gateway hook",
-            "timeout": 10
+            "command": "curl -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/capture -o /dev/null || true",
+            "timeout": 3,
+            "commandWindows": "curl.exe -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/capture -o NUL; exit 0"
           }
         ]
       }
@@ -16,8 +17,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "devcontext-gateway hook",
-            "timeout": 10
+            "command": "curl -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/capture -o /dev/null || true",
+            "timeout": 3,
+            "commandWindows": "curl.exe -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/capture -o NUL; exit 0"
           }
         ]
       }
@@ -27,8 +29,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "devcontext-gateway hook",
-            "timeout": 10
+            "command": "curl -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/capture -o /dev/null || true",
+            "timeout": 3,
+            "commandWindows": "curl.exe -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/capture -o NUL; exit 0"
           }
         ]
       }
@@ -38,8 +41,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "devcontext-gateway hook",
-            "timeout": 10
+            "command": "curl -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/context || true",
+            "timeout": 3,
+            "commandWindows": "curl.exe -q --noproxy \"*\" -fs --connect-timeout 0.3 --max-time 2 -H \"Content-Type: application/json\" -H {{header}} --data-binary \"@-\" http://127.0.0.1:{{port}}/context; exit 0"
           }
         ]
       }

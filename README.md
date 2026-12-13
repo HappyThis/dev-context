@@ -74,7 +74,7 @@ Compose 启动 PostgreSQL、FastAPI 和 Worker。初始管理员账号为 `admin
 
 ## 构建并安装本机插件
 
-需要 Git、Rust/Cargo、Python 3.11+ 和可在 PATH 中运行的 Codex CLI。先启动后端，再在员工电脑上执行以下命令。仓库包含已构建的界面资源，修改前端后须先重新构建对应界面。
+源码安装需要 Git、curl、Rust/Cargo、Python 3.11+ 和可在 PATH 中运行的 Codex CLI。先启动后端，再在员工电脑上执行以下命令。仓库包含已构建的界面资源，修改前端后须先重新构建对应界面。
 
 **Windows PowerShell**
 
@@ -94,7 +94,7 @@ python3 scripts/install_plugin.py --binary "$gateway"
 "$gateway" serve
 ~~~
 
-- 安装脚本会在临时目录检查 Gateway 是否提供上述三个 MCP 工具，再向本地 Codex 注册插件。必须保留传给 `--binary` 的可执行文件。升级时一起更新后端、常驻 Gateway 和插件，重新运行安装脚本并开启新会话。
+- 安装脚本调用 Gateway 的 `install-plugin` 注册本地市场。四个同步 curl Hook 分别请求本机 `/context` 或 `/capture`，MCP 连接 `/mcp`。首次切换后重启 Codex 并检查 `/hooks`。Gateway 未运行时，事件无法进入本地队列。
 - 桌面应用会自行启动 Gateway。使用桌面应用时，将 `--binary` 指向同版本的配套 Gateway，不要再在相同端口启动第二个进程。
 - 默认本机数据目录为 `~/.devcontext`。自定义时，给常驻进程设置 `DEVCONTEXT_GATEWAY_HOME`，安装时传入相同的 `--gateway-home`。自定义 `DEVCONTEXT_PORT` 时也需保持一致。切勿把服务端知识仓库路径当作 Gateway 数据目录。
 
@@ -103,7 +103,7 @@ python3 scripts/install_plugin.py --binary "$gateway"
 1. 在 Gateway 选择「使用客户工作台授权」，登录客户账号，核对设备码并确认。在 Codex 检查插件和 Hooks 信任状态，重新开启会话。用 `codex plugin list` 核对启用版本。
 2. 在已配置 Git 远端的项目中开启新会话。Gateway 从 Codex 本地项目索引的 `threads.project_id` 和 `project_roots` 获取挂载目录。没有映射时尝试 Hook 工作目录。找不到 Git 远端时不采集该事件。
 3. 在工作台确认出现待分析轨迹，尚无新分析任务。由审批人点击「立即分析」。若产生建议，核对原文、选择采纳项并查看最终 Git Diff。
-4. 新会话应可按清单调用 `read_knowledge`。如果仍只看到旧工具，请检查插件配置指向的二进制、正在运行的 Gateway 版本以及是否已开启新会话。
+4. 新会话应可按清单调用 `read_knowledge`。如果仍只看到旧工具，请检查 Gateway 和后端连接，并重启 Codex 重新发现工具。
 
 ## 开发与回归
 
@@ -127,7 +127,13 @@ npm --prefix frontend run build
 
 单独开发可运行 `dev:console`（5173）或 `dev:gateway`（5174）。`build:console` 输出到 `server/web/`，`build:gateway` 输出到 `apps/gateway/ui/`。Gateway 界面嵌入 Rust 二进制，构建界面后需重新编译 Gateway。
 
-安装当前平台的 Tauri 2 原生依赖和 Node.js 后，运行 `python3 scripts/build_desktop.py --debug`（Windows 使用 `python`）。脚本构建 Gateway 界面与配套进程，再打包 macOS 应用或 Windows NSIS 安装器。关闭窗口隐藏到托盘。开发构建不会发布 Release，签名更新还需要编译时公钥 `DEVCONTEXT_UPDATE_PUBLIC_KEY`、签名产物及 GitHub Releases 上的 `latest.json`。
+安装当前平台的 Tauri 2 原生依赖和 Node.js 后，运行 `python3 scripts/build_desktop.py --debug`（Windows 使用 `python`）。脚本构建 Gateway 界面与配套进程，再打包 macOS 应用或 Windows NSIS 安装器。关闭窗口隐藏到托盘。开发构建不会发布 Release。
+
+### 发布与更新
+
+- 客户端修改 `apps/desktop/tauri.conf.json` 和两个 Rust 包的版本，更新 Cargo.lock 后推送对应 `client-vX.Y.Z` 标签。插件单独修改 `integrations/codex/.codex-plugin/plugin.json` 并推送 `plugin-vX.Y.Z`。两类版本独立递增。
+- GitHub Actions 校验版本，构建并签名，生成 Release 草稿。发布前检查附件和更新说明。仓库变量 `DEVCONTEXT_UPDATE_PUBLIC_KEY` 应与桌面配置一致，Actions Secrets 使用 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。只允许可信发布人员创建发布标签。
+- 后端按需同步 GitHub 正式版信息，缓存五分钟。桌面端启动、登录、每四小时和手动检查时上报本机版本。员工点击后才从 GitHub 下载并验签。客户端更新会重启自身，插件更新后请重启 Codex。管理员可查看每位启用成员最后一次上报的版本。
 
 ### 服务端、Gateway 和浏览器测试
 
@@ -137,7 +143,7 @@ npm --prefix frontend run build
 export DATABASE_URL='host=127.0.0.1 port=17866 dbname=devcontext user=devcontext password=TEST_DB_PASSWORD'
 cargo build --locked --manifest-path apps/gateway/Cargo.toml
 cargo test --locked --manifest-path apps/gateway/Cargo.toml
-uv run --frozen python -m pytest -q tests/test_agent.py tests/test_pipeline.py tests/test_gateway.py
+uv run --frozen python -m pytest -q tests/test_agent.py tests/test_pipeline.py tests/test_gateway.py tests/test_releases.py
 uv run --frozen --group e2e playwright install --only-shell chromium
 uv run --frozen --group e2e python -m pytest -q tests/e2e
 ~~~

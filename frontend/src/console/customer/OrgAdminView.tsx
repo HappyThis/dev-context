@@ -1,3 +1,4 @@
+import { VersionOverview } from "../VersionOverview";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
@@ -44,7 +45,7 @@ export function OrgAdminView({
   onLibrariesChanged,
   onSelfResigned,
 }: OrgAdminViewProps) {
-  const [tab, setTab] = useState<"libraries" | "members">("libraries");
+  const [tab, setTab] = useState<"libraries" | "members" | "versions">("libraries");
   const [overview, setOverview] = useState<OrgOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -432,10 +433,14 @@ export function OrgAdminView({
               {overview.accounts.length}
             </span>
           </button>
+          <button type="button" onClick={() => setTab("versions")}
+            className={`pb-2.5 text-[13.5px] cursor-pointer ${tab === "versions" ? "border-b-2 border-[var(--dc-ink)] font-semibold" : "text-[var(--dc-muted)]"}`}>
+            客户端与插件版本
+          </button>
         </nav>
 
         <div className="flex items-center gap-2 pb-2">
-          {tab === "libraries" ? (
+          {tab === "versions" ? null : tab === "libraries" ? (
             <>
               <button
                 type="button"
@@ -479,6 +484,7 @@ export function OrgAdminView({
         </div>
       </div>
 
+      {tab === "versions" && <VersionOverview />}
       {/* 分区 1：知识库与权限 */}
       {tab === "libraries" && (
         <div className="overflow-hidden rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface)]">

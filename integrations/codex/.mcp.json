@@ -1,1 +1,10 @@
-{"mcpServers":{"devcontext":{"command":"devcontext-gateway","args":["mcp"]}}}
+{
+  "mcpServers": {
+    "devcontext": {
+      "url": "http://127.0.0.1:{{port}}/mcp",
+      "http_headers": {
+        "x-devcontext-mcp": "{{token}}"
+      }
+    }
+  }
+}

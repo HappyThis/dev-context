@@ -10,6 +10,14 @@ import subprocess
 parser = argparse.ArgumentParser()
 parser.add_argument("--debug", action="store_true")
 args = parser.parse_args()
+# Only the final Tauri packaging step needs the signing credentials.
+signing = {
+    name: os.environ.pop(name)
+    for name in ("TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
+    if name in os.environ
+}
+if not args.debug and signing and not signing.get("TAURI_SIGNING_PRIVATE_KEY"):
+    parser.error("TAURI_SIGNING_PRIVATE_KEY must be set for a signed build")
 root = Path(__file__).resolve().parent.parent
 system = platform.system()
 if system not in ("Darwin", "Windows"):
@@ -52,4 +60,7 @@ cmd = [
 ]
 if args.debug:
     cmd.append("--debug")
-subprocess.run(cmd, cwd=desktop, check=True)
+    signing.clear()
+elif signing:
+    cmd.extend(["--config", "tauri.signed.conf.json"])
+subprocess.run(cmd, cwd=desktop, check=True, env={**os.environ, **signing})
