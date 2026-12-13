@@ -4,12 +4,13 @@ import os
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import uvicorn
 
 from server import worker
-from server.agent import record
+from server.agent import ApplyResult, FileOperation
 from server.api import api
 
 pw = pytest.importorskip("playwright.sync_api", reason="install the e2e dependency group")
@@ -64,7 +65,7 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
             "session_id": "e2e",
             "event_id": "turn1",
             "kind": "UserPromptSubmit",
-            "body": {"prompt": "结算使用订单号对账"},
+            "body": {"prompt": "结算使用订单号对账。财务每周五出账。"},
             "occurred_at": "2026-12-04T00:00:00Z",
         },
     )
@@ -73,7 +74,7 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
     report_url = f"{console_url}/user/#project/{project}/report"
 
     with pw.sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = playwright.chromium.launch(executable_path=os.getenv("DEVCONTEXT_TEST_CHROMIUM"))
         try:
             context = browser.new_context()
             admin = context.new_page()
@@ -110,12 +111,17 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
 
             customer.reload()
             customer.get_by_role("link", name="变更审批", exact=True).click()
-            with customer.expect_response(lambda response: response.url.endswith("/analyze")) as started:
-                customer.get_by_role("button", name="立即分析", exact=True).click()
+            # Capturing a trace and opening the report must not enqueue analysis.
+            analyze = customer.get_by_role("button", name="立即分析", exact=True)
+            pw.expect(analyze).to_be_enabled()
+            pw.expect(customer.get_by_text("还没有分析记录", exact=True)).to_be_visible()
+            assert not worker.once(analyzer=lambda _: pytest.fail("Analysis started without a click"))
+            with customer.expect_response(f"**/projects/{project}/analyze") as started:
+                analyze.click()
             assert started.value.status == 202
+            run_id = started.value.json()["id"]
             pw.expect(customer.get_by_text("正在分析新增开发轨迹")).to_be_visible()
-            pw.expect(customer.get_by_role("button", name="立即分析", exact=True)).to_be_disabled()
-            record(started.value.json()["id"], {"type": "stage.changed", "stage": "investigating"})
+            pw.expect(analyze).to_be_disabled()
 
             assert worker.once(
                 lambda _: {
@@ -123,43 +129,71 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
                     "report_summary": "结算兼容要求",
                     "suggestions": [
                         {
-                            "path": "external/orders.md",
-                            "action": "add",
+                            "category": "external",
+                            "action": "create",
                             "title": "保留订单号",
+                            "summary": "财务使用订单号对账",
+                            "content": "结算回调必须保留订单号。",
                             "reason": "兼容结算",
-                            "markdown": "# 对账字段",
                             "quote": "使用订单号",
                             "evidence_seq": trace.json()["seq"],
                             "non_code_context": "财务端对账规则由财务团队提供。",
                         },
                         {
-                            "path": "external/extra.md",
-                            "action": "add",
-                            "title": "其他建议",
-                            "reason": "用于验证整份表单",
-                            "markdown": "# 未采纳",
-                            "quote": "使用订单号",
+                            "category": "domain",
+                            "action": "create",
+                            "title": "每周出账",
+                            "summary": "财务出账安排",
+                            "content": "财务每周五出账。",
+                            "reason": "安排对账时间",
+                            "quote": "财务每周五出账",
                             "evidence_seq": trace.json()["seq"],
                             "non_code_context": "另一个外部对账期的约定。",
                         },
                     ],
                 }
             )
-            approval = customer.get_by_role("region", name="知识变更")
-            pw.expect(approval.get_by_text("新增", exact=True)).to_have_count(2)
-            pw.expect(customer.get_by_text("结算兼容要求", exact=True)).to_be_visible()
-            approval.get_by_role("button", name="查看详情").first.click()
-            pw.expect(approval.get_by_role("heading", name="对账字段")).to_be_visible()
-            approval.get_by_role("button", name="依据与原话").click()
-            pw.expect(approval.get_by_text("财务端对账规则由财务团队提供。")).to_be_visible()
-            pw.expect(approval.get_by_text("使用订单号")).to_be_visible()
-            customer.get_by_role("checkbox", name="保留订单号").check()
-            customer.get_by_role("button", name="提交审批", exact=True).click()
-            pw.expect(approval.get_by_text("已采纳", exact=True)).to_be_visible()
+            pw.expect(customer.get_by_text("结算回调必须保留订单号。", exact=True)).to_be_visible()
+            pw.expect(customer.get_by_text("财务端对账规则由财务团队提供。")).to_be_visible()
+            pw.expect(customer.get_by_text("使用订单号", exact=True)).to_be_visible()
+            pw.expect(customer.get_by_role("checkbox", name="采纳建议：每周出账")).not_to_be_checked()
+            customer.get_by_role("checkbox", name="采纳建议：保留订单号").check()
+            with customer.expect_response(f"**/runs/{run_id}/approve") as approval:
+                customer.get_by_role("button", name="确认通过并同步入库（1）").click()
+            assert approval.value.json()["status"] == "applying"
+            pw.expect(customer.get_by_text("正在合稿并同步入库", exact=True)).to_be_visible()
 
-            customer.get_by_role("link", name="项目知识", exact=True).click()
-            customer.get_by_role("link", name="对账字段", exact=True).click()
-            pw.expect(customer.locator("#knowledge-preview").get_by_role("heading", name="对账字段")).to_be_visible()
+            def apply_approved(payload):
+                assert [item["title"] for item in payload["approved_items"]] == ["保留订单号"]
+                return ApplyResult(
+                    summary="新增结算契约",
+                    operations=[
+                        FileOperation(
+                            action="write",
+                            path="external/orders.md",
+                            markdown=(
+                                "---\nname: orders\ndescription: 修改结算回调前必读\n---\n\n"
+                                "# 对账字段\n\n结算回调必须保留订单号。\n"
+                            ),
+                        )
+                    ],
+                )
+
+            # Playwright's synchronous driver already runs an asyncio loop on this thread.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(worker.once, applier=apply_approved).result()
+            published = client.get(f"/api/runs/{run_id}").json()
+            assert published["status"] == "published", published.get("apply_error")
+            pw.expect(customer.get_by_text("已发布 · 采纳 1/2", exact=True)).to_be_visible()
+            pw.expect(customer.get_by_text("已拒绝", exact=True)).to_be_visible()
+            customer.get_by_role("button", name="查看入库 Git Diff").click()
+            pw.expect(customer.get_by_text("external/orders.md", exact=True)).to_be_visible()
+            pw.expect(analyze).to_be_disabled()
+
+            customer.get_by_role("link", name="知识内容", exact=True).click()
+            customer.get_by_role("navigation", name="知识目录").get_by_role("link", name="对账字段").click()
+            pw.expect(customer.get_by_role("heading", name="对账字段", exact=True)).to_be_visible()
+            pw.expect(customer.get_by_text("结算回调必须保留订单号。", exact=True)).to_be_visible()
 
             # Grant temporary write permission from UI, write via agent API, then revoke.
             customer.get_by_role("button", name="临时授权整理", exact=True).click()
@@ -168,17 +202,18 @@ def test_select_approvers_analyze_approve_and_temp_grant(console_url, client):
             pw.expect(grant_dialog).not_to_be_visible()
             pw.expect(customer.get_by_text("整理授权", exact=False)).to_be_visible()
 
-            write_res = client.post(
-                "/api/knowledge/write",
-                json={
-                    "repository": remote,
-                    "action": "write",
-                    "path": "deployment/prod.md",
-                    "markdown": "# 生产环境\n\n域名：`orders.prod.internal`",
-                },
-            )
-            assert write_res.status_code == 200
+            write = {
+                "project": remote,
+                "action": "write",
+                "path": "runtime/prod.md",
+                "markdown": (
+                    "---\nname: prod\ndescription: 发布前核对生产域名\n---\n\n"
+                    "# 生产环境\n\n域名：`orders.prod.internal`"
+                ),
+            }
+            client.post("/api/knowledge/write", json=write).raise_for_status()
             customer.get_by_role("button", name="收回", exact=True).click()
             pw.expect(customer.get_by_role("button", name="临时授权整理", exact=True)).to_be_visible()
+            assert client.post("/api/knowledge/write", json=write).status_code == 403
         finally:
             browser.close()

@@ -1,114 +1,147 @@
 # DevContext
 
-DevContext 从开发会话提取值得复用的项目知识。一个 Codex 项目可以挂载多个 Git 仓库，每个事件在所属组织内存一份，并关联该事件发生时挂载的仓库。服务端 Agent 根据分析 Skill 核对证据，用户审批后的 Markdown 通过 Git 发布，后续会话可用 MCP 检索。
+DevContext 把开发会话里能长期复用、却无法从仓库和本地运行中获知的事实，整理成团队可共享的知识。例如，外部结算系统仍要求保留某个字段，或某个环境有特殊的发布顺序。临时排障记录、未经验证的推测和未实施的需求不应入库。一次分析可以没有任何建议。
 
-## Docker Compose 部署后端
+**轨迹自动采集，分析手动触发。** 新轨迹只增加待分析数量。具有准入审批权限的成员在客户工作台点击「立即分析」后，Worker 才开始处理增量。打开页面、上传事件和等待一段时间都不会触发分析。
 
-服务器需要 Docker Engine 26+ 和 Docker Compose v2。获取项目代码后，在仓库根目录执行：
+## 从开发会话到下一次复用
 
-```sh
+1. Codex 插件通过 UserPromptSubmit、PostToolUse 和 Stop Hook 将提示词、工具输入输出及最终回复等事件交给本机 Gateway。Gateway 将待发送事件存入 SQLite，联网后上传。一个会话可以挂载多个 Git 仓库，同一事件在组织内去重并关联到当时的仓库。
+2. 在「知识库 → 目标仓库 → 变更审批」查看待分析量，手动点击「立即分析」。服务端固定本次事件范围和知识库版本。分析 Agent 核对轨迹原文与现有知识，按新增、变更、废弃给出独立建议及证据。
+3. 审批人逐条勾选要采纳的内容，一次提交。没有建议或全部拒绝时，流程直接完结并推进分析进度，不生成 Git 提交。
+4. 有采纳项时，应用 Agent 只接收获批建议和相关知识库内容，负责合稿、写入及必要的归档。服务端校验路径、文档格式、凭据、锁定保护和容量后，将本次变更发布为一个 Git 提交。工作台可查看 Git Diff。入库失败时保留审批决定，可重试或取消。
+5. 下次会话启动时，SessionStart 加载关联仓库及该成员可读的全部通用库的常用文档清单，只包含路径、名称和描述。Codex 按需获取正文。遇到值得记录的外部背景，插件可以在任务完成后简短询问一次，补充信息随会话保留，等待下次手动分析。
+
+同一知识库只允许一个未完结的审批流程，临时写入授权与审批流程互斥。需要直接整理知识时，由审批人在「知识内容」开启「临时授权整理」，指定成员和时长（5～240 分钟，默认 30 分钟）。授权可提前收回。
+
+## 组织、权限与知识库
+
+平台管理员在 `/admin/` 创建组织、添加客户账号、指定组织管理员。组织管理员在 `/user/` 的「组织管理」中维护成员、知识库和权限，并拥有本组织全部知识库的准入审批权限。普通成员按库获得无访问、只读或准入审批权限，成员单独设置优先于库的默认权限。
+
+| 能力 | 绑定 Git 仓库的知识库 | 通用知识库 |
+| --- | --- | --- |
+| 创建 | 首次收到关联事件时自动创建，也可按远端地址预建 | 默认有 `@environment`，可另建 `@<slug>` |
+| 维护 | 手动触发轨迹分析、审批发布，或临时授权整理 | 人工维护，通过临时授权整理 |
+| 目录 | `domain/` 业务口径、`decisions/` 架构取舍、`external/` 外部契约、`runtime/` 环境与发布，每类只放一层文件 | 支持多层英文目录 |
+| 容量 | 常用区默认 64 KB，组织和单库可配置 32～256 KB | 无常用区总容量限制 |
+| 归档 | 可锁定常用文档，仍然有效的低频文档可移至 `archive/<原路径>`，不计入常用区 | 不提供归档和锁定 |
+
+两类库都使用带 YAML Frontmatter 的 Markdown。文件名使用小写英文 slug，`name` 使用英文标识，`description` 用不超过 500 个字符说明适用场景。正文非空。不要写入密码、令牌或带凭据的 URL，只记录获取权限的途径。
+
+~~~markdown
+---
+name: settlement-compatibility
+description: 修改订单回调前阅读，说明财务系统的对账约定。
+---
+
+# 结算对账
+
+财务系统按原订单号对账。修改回调字段前，先与财务团队核对兼容方案。
+~~~
+
+| MCP 工具 | 用法 |
+| --- | --- |
+| `read_knowledge(project, path?)` | 省略路径列出常用文档，指定路径读取完整文档，包括归档文件 |
+| `search_archive(project, query, category?, limit?)` | 按关键词和可选分类检索仓库归档，返回匹配片段 |
+| `write_knowledge(project, action, path, …)` | 授权有效时写入、删除、归档或恢复。写入提供完整 `markdown`，可传 `baseline` 检查版本 |
+
+`project` 填 Git 远端地址或通用库标识。删除用于已失效的内容，历史 Git 版本仍可追溯。
+
+## 启动后端
+
+准备 Docker Engine 26+ 与 Docker Compose v2。从仓库根目录执行。已有部署请保留原有 `.env`。
+
+~~~sh
 cp .env.example .env
-# 编辑 .env，填写数据库密码、初始管理员密码和 OpenAI API 密钥。
+# 填写 POSTGRES_PASSWORD、DEVCONTEXT_ADMIN_PASSWORD 和 OPENAI_API_KEY
 docker compose up -d --build --wait
 docker compose ps
-```
+~~~
 
-Compose 启动 PostgreSQL、FastAPI 和 Worker。Worker 用 Python Agents SDK 直接调用 Responses API，知识正文由后端 Git 管理。Gateway 和本地 Codex 插件继续负责轨迹采集以及 MCP 查询。
+Compose 启动 PostgreSQL、FastAPI 和 Worker。初始管理员账号为 `admin@localhost`。后端在启动时执行数据库迁移。升级前请同时备份 PostgreSQL 的 `devcontext_pgdata` 卷和 `DEVCONTEXT_DATA` 下的 `repos/`，后者默认位于 `~/.local/share/devcontext-dev/repos/`。旧版知识格式与 V2 不同，升级前应在副本上核对存量文档和待审任务。
 
-分析和知识对话使用同一个 Agent，默认模型为 `gpt-6.2-sol`，推理强度为 `high`，上下文压缩触发阈值为 240,000 tokens。可通过 `.env` 的 `DEVCONTEXT_AGENT_MODEL`、`DEVCONTEXT_AGENT_REASONING` 和 `DEVCONTEXT_AGENT_COMPACT_THRESHOLD` 设置。每次运行最多 40 轮、5 分钟。
-
-升级时同时部署新版后端和 Gateway。后端启动时执行一次性迁移，保留既有 Git 版本、历史建议和审批结果。已有知识库通过一次 Git 提交生成目录索引，保留原有正文和人工简介。旧 Runner 尚未完成或审批的任务保留在历史中，需要由新 Agent 重新分析。历史轨迹没有可靠发生时间的记录仍可按序号查询。Gateway 升级时用原有本地采集时间补齐未上传的队列。新事件要求提交 `occurred_at`。
-
-管理端和客户工作台仍通过 `127.0.0.1:17865` 访问，首次初始化的管理账号为 `admin@localhost`。仅查看页面时可以使用 SSH 端口转发。给员工接入时，通过 HTTPS 反向代理指向 `127.0.0.1:17865`，设置 `DEVCONTEXT_HTTPS=1`，并将开发电脑上 Gateway 的 `DEVCONTEXT_API` 指向该 HTTPS 地址。
-
-数据库保存在 `devcontext_pgdata` 卷，已发布知识保存在 `DEVCONTEXT_DATA` 下的 `repos/`，默认 `~/.local/share/devcontext-dev/repos/`。两处数据应一起备份。从旧版宿主机部署迁移时，先停掉原 API 和 Worker，继续使用原有的 `DEVCONTEXT_DATA` 和数据库密码。已有账号的密码保持原值。`docker compose down` 停止服务并保留数据库和知识文件。
-
-## 本地运行
-
-本地后端也按上面的方式用 Compose 启动。需要从源码联调 Gateway 时，在开发电脑上用 Rust/Cargo 构建并启动它：
-
-```sh
-cargo build --locked --manifest-path apps/gateway/Cargo.toml
-./apps/gateway/target/debug/devcontext-gateway serve
-```
-
-Windows 运行 `.\apps\gateway\target\debug\devcontext-gateway.exe serve`。Gateway 的令牌与离线队列在 `~/.devcontext`，可用 `DEVCONTEXT_GATEWAY_HOME` 更改。试用环境使用私有 CA 或自签名证书时，将 `DEVCONTEXT_CA_CERT` 指向事先核对过的 PEM 证书文件。Gateway 会以该证书作为后端的信任根，并继续校验后端地址。
-
-| 入口 | 地址 |
-|---|---|
+| 入口 | 默认地址 |
+| --- | --- |
 | 平台管理端 | http://127.0.0.1:17865/admin/ |
 | 客户工作台 | http://127.0.0.1:17865/user/ |
-| 本机 Gateway | http://127.0.0.1:17867/ |
 | API 文档 | http://127.0.0.1:17865/docs |
+| 员工电脑上的 Gateway | http://127.0.0.1:17867/ |
 
-三个静态设计原型归档在 `prototypes/`。从仓库根目录启动静态服务后访问 `/prototypes/`，也可直接打开 `prototypes/index.html`。原型数据保存在浏览器里。
+- 正式部署使用 HTTPS 反向代理转发到 `127.0.0.1:17865`，设置 `DEVCONTEXT_HTTPS=1`。员工电脑上将 `DEVCONTEXT_API` 指向该 HTTPS 地址。私有 CA 环境可用 `DEVCONTEXT_CA_CERT` 指定已核验的 PEM 文件。
+- Worker 使用 OpenAI Agents SDK。默认模型为 `gpt-6.2-sol`，推理强度为 `high`，阶段一上下文压缩阈值为 100000 tokens，可在 `.env` 配置。阶段一最多 20 轮、300 秒。阶段二每次最多 4 轮、300 秒，文档校验失败时总计最多尝试 3 次。
+- 注意容量覆盖顺序。服务端优先读取环境变量 `DEVCONTEXT_KNOWLEDGE_BYTES`，随后才读取单库和组织设置。当前 `compose.yaml` 默认仅给 API 传入 65536。要使用组织和单库设置，请在部署配置中移除该覆盖项，确保 API 与 Worker 使用一致的容量来源。
+- 轨迹可能含有敏感业务信息。上线前应确认采集范围、存储权限和模型使用范围。知识写入时的凭据检查不代表原始轨迹已经脱敏。
 
-## 回归测试
+## 构建并安装本机插件
 
-测试需要 Git、Python 3.11+、uv、Rust/Cargo 和 PostgreSQL。可以用测试配置的 `.env` 启动数据库，连接字符串里的密码与 `.env` 的 `POSTGRES_PASSWORD` 一致：
+需要 Git、Rust/Cargo、Python 3.11+ 和可在 PATH 中运行的 Codex CLI。先启动后端，再在员工电脑上执行以下命令。仓库包含已构建的界面资源，修改前端后须先重新构建对应界面。
 
-```sh
-docker compose up -d --wait db
+**Windows PowerShell**
+
+~~~powershell
+cargo build --locked --release --manifest-path apps/gateway/Cargo.toml
+$gateway = ".\apps\gateway\target\release\devcontext-gateway.exe"
+python scripts/install_plugin.py --binary $gateway
+& $gateway serve
+~~~
+
+**macOS / Linux**
+
+~~~sh
+cargo build --locked --release --manifest-path apps/gateway/Cargo.toml
+gateway=./apps/gateway/target/release/devcontext-gateway
+python3 scripts/install_plugin.py --binary "$gateway"
+"$gateway" serve
+~~~
+
+- 安装脚本会在临时目录检查 Gateway 是否提供上述三个 MCP 工具，再向本地 Codex 注册插件。必须保留传给 `--binary` 的可执行文件。升级时一起更新后端、常驻 Gateway 和插件，重新运行安装脚本并开启新会话。
+- 桌面应用会自行启动 Gateway。使用桌面应用时，将 `--binary` 指向同版本的配套 Gateway，不要再在相同端口启动第二个进程。
+- 默认本机数据目录为 `~/.devcontext`。自定义时，给常驻进程设置 `DEVCONTEXT_GATEWAY_HOME`，安装时传入相同的 `--gateway-home`。自定义 `DEVCONTEXT_PORT` 时也需保持一致。切勿把服务端知识仓库路径当作 Gateway 数据目录。
+
+### 接入验收
+
+1. 在 Gateway 选择「使用客户工作台授权」，登录客户账号，核对设备码并确认。在 Codex 检查插件和 Hooks 信任状态，重新开启会话。用 `codex plugin list` 核对启用版本。
+2. 在已配置 Git 远端的项目中开启新会话。Gateway 从 Codex 本地项目索引的 `threads.project_id` 和 `project_roots` 获取挂载目录。没有映射时尝试 Hook 工作目录。找不到 Git 远端时不采集该事件。
+3. 在工作台确认出现待分析轨迹，尚无新分析任务。由审批人点击「立即分析」。若产生建议，核对原文、选择采纳项并查看最终 Git Diff。
+4. 新会话应可按清单调用 `read_knowledge`。如果仍只看到旧工具，请检查插件配置指向的二进制、正在运行的 Gateway 版本以及是否已开启新会话。
+
+## 开发与回归
+
+| 目录 | 用途 |
+| --- | --- |
+| `apps/gateway/`、`apps/desktop/` | Rust Gateway、SQLite 队列、Tauri 桌面与托盘 |
+| `integrations/codex/` | 插件清单、Hooks、MCP、读取与轻问两个 Skill |
+| `analysis/skills/` | 分析和应用两个阶段的 Agent 指令 |
+| `server/` | API、Worker、证据查询、Git 发布、PostgreSQL 表与迁移 |
+| `frontend/src/` | React + TypeScript，管理端、客户工作台与 Gateway 共用组件 |
+| `tests/`、`tests/e2e/` | 服务端和 Gateway 回归、Chromium 工作台验收 |
+| `prototypes/` | 历史静态原型，数据仅存于浏览器 |
+
+### 前端和桌面
+
+~~~sh
+npm --prefix frontend ci
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
+~~~
+
+单独开发可运行 `dev:console`（5173）或 `dev:gateway`（5174）。`build:console` 输出到 `server/web/`，`build:gateway` 输出到 `apps/gateway/ui/`。Gateway 界面嵌入 Rust 二进制，构建界面后需重新编译 Gateway。
+
+安装当前平台的 Tauri 2 原生依赖和 Node.js 后，运行 `python3 scripts/build_desktop.py --debug`（Windows 使用 `python`）。脚本构建 Gateway 界面与配套进程，再打包 macOS 应用或 Windows NSIS 安装器。关闭窗口隐藏到托盘。开发构建不会发布 Release，签名更新还需要编译时公钥 `DEVCONTEXT_UPDATE_PUBLIC_KEY`、签名产物及 GitHub Releases 上的 `latest.json`。
+
+### 服务端、Gateway 和浏览器测试
+
+准备独立的 PostgreSQL 测试库、uv 和 Git。可在测试环境用 `docker compose up -d --wait db` 启动数据库。设置 `DATABASE_URL` 指向测试库，示例中的密码应替换为测试配置的 `POSTGRES_PASSWORD`。
+
+~~~sh
 export DATABASE_URL='host=127.0.0.1 port=17866 dbname=devcontext user=devcontext password=TEST_DB_PASSWORD'
 cargo build --locked --manifest-path apps/gateway/Cargo.toml
 cargo test --locked --manifest-path apps/gateway/Cargo.toml
-uv run --frozen python -m pytest -q
-```
-
-在 PowerShell 中用 `$env:DATABASE_URL = '…'` 设置同一连接字符串。如需运行浏览器回归，再执行：
-
-```sh
+uv run --frozen python -m pytest -q tests/test_agent.py tests/test_pipeline.py tests/test_gateway.py
 uv run --frozen --group e2e playwright install --only-shell chromium
 uv run --frozen --group e2e python -m pytest -q tests/e2e
-```
+~~~
 
-测试使用独立的 PostgreSQL schema、临时知识库和随机监听端口。
+PowerShell 使用 `$env:DATABASE_URL = '…'`。已有可用的 Chromium 时，可把 `DEVCONTEXT_TEST_CHROMIUM` 设为其可执行文件的绝对路径。Gateway 测试默认查找 debug 构建，缺少二进制时会跳过。浏览器测试共用一个浏览器上下文验证双控制台登录、跨页授权、手动分析、部分采纳、两阶段发布、Git Diff 和临时授权收回。它使用独立数据库 schema、临时 Git 仓库和模拟的模型输出，无需调用线上模型。
 
-## 接入与验收
-
-1. 在管理端创建组织、添加客户，可随机初始化密码。用客户账号登录客户工作台。
-2. 在 Gateway 页面选「使用客户工作台授权」。在浏览器核对设备码并确认，Gateway 将轮询并取得当前组织的设备凭据。停用账号会使后端拒绝它的所有会话。
-3. 安装 Codex 插件。它包含 Hook、知识检索 Skill 和 stdio MCP。MCP 与 Hook 都连接本机 Gateway。可从源码为本机客户端注册插件：
-   ```sh
-   python3 scripts/install_plugin.py --binary apps/gateway/target/debug/devcontext-gateway
-   ```
-   Windows 指定同目录的 `devcontext-gateway.exe`。使用独立的 `CODEX_HOME` 和 `DEVCONTEXT_DATA` 可以在测试配置内演练安装。如果服务使用自定义数据目录，安装时传入同一目录的 `--gateway-home`。安装后在 Codex 确认 Hooks 信任，开启新的本地项目会话。采集从新事件开始；有项目映射时关联映射中的 Git 仓库，未映射时使用 Hook 工作目录的 Git 远程地址。
-4. 在挂载 Git 仓库的 Codex 项目中提出真实背景约束。Gateway 读取 Codex 本地项目索引中的会话归属与全部挂载目录，通过 Git 取得远端地址，去除凭据后生成快照。当前适配器依赖桌面版使用的 `threads.project_id` 和 `project_roots` 表。未知会话或缺少 Git 远程地址时不会根据目录名推断归属。
-5. 客户工作台选择「立即分析」，或按事件实际发生时间指定范围。Agent 仅收集从仓库代码、测试、配置和文档无法获取的知识。完成后在变更清单一次提交所有决定，清单支持新增、删除、归档和修改。一次审批将获批文件和各级索引提交为一个 Git 版本。已发布知识可以通过插件的 `search_knowledge` 工具在线检索。
-6. 在项目知识页选中文档发起对话。Agent 可以回答问题、回查旧版本和历史报告，也可以分析轨迹并提出修改。对话产生的报告使用相同审批入口。
-
-## 运行和数据边界
-
-- **采集。** Rust Gateway 在本机 SQLite 事务中记录挂载快照和待发送事件，上传成功后清除队列项。事件 ID 和服务端唯一约束共同处理重试。队列按后端与组织隔离。当前适配器支持有远程 URL 的 HTTP(S)、SSH 和 Git 仓库。
-- **隔离分析。** 同一 Agent 配置可创建多个任务实例，每次固定目标知识库、Git 基线和事件上界。仓库实例只读本仓库的轨迹与知识。组织共享知识使用明确的组织范围。工具支持按事件编号前后跳转、按发生时间筛选、按 Git 版本回读和查看旧报告。
-- **运行和审计。** Worker 从 `.env` 获取 `OPENAI_API_KEY`。数据库记录加载的 Skill、工具访问的引用、压缩、用量和审批结果。工作台通过 SSE 读取这些事件。SDK 的外部追踪关闭，工具结果按需传入模型上下文。
-- **知识发布。** 知识正文保存在各知识库独立的 bare Git 仓库中。审批提交按项目加锁并校验基线，重复提交返回原结果。根和各级目录的 `index.md` 随获批项更新。日期回顾和对话审批不推进日常增量游标。归档内容保留在归档查询中，删除内容仍可通过历史 Git 版本查到。
-- **配置。** 自动分析周期默认 86400 秒，`DEVCONTEXT_ANALYSIS_INTERVAL=0` 关闭定时调度。开发默认容量为每个知识库 65536 字节，`DEVCONTEXT_KNOWLEDGE_BYTES` 可调整。管理员按知识库设置成员的无访问、只读知识、审阅变更或审批发布权限。同组织成员默认只能阅读和检索已发布知识，审阅权限开放分析、项目对话与建议依据，审批发布权限另可提交决定及保存文件。正式 HTTPS 部署需设置 `DEVCONTEXT_HTTPS=1` 并配置独立密钥、存储和备份。
-- **共享环境知识。** 新建组织时创建 `@environment`。其分析可以阅读组织所有项目的证据；项目知识则从挂载关联取增量范围。SessionStart 会尝试载入环境索引和仓库知识描述，已发布文件按需检索。
-
-## 构建桌面端
-
-```sh
-python3 scripts/build_desktop.py --debug
-```
-
-脚本先构建当前平台的 Rust Gateway，然后以 sidecar 形式打入 Tauri 2 应用。macOS 生成 .app，Windows 构建 NSIS 安装器。构建需要该平台的 Tauri 原生编译依赖与 Node.js。关闭窗口会隐藏到托盘，托盘菜单可以重新打开或退出。网页和桌面共用 Gateway 界面。
-
-签名更新渠道使用编译时的 `DEVCONTEXT_UPDATE_PUBLIC_KEY` 和 GitHub Releases 上的 `latest.json`。发布更新还需要对应签名私钥、按平台产生签名产物并上传；本仓库的开发构建不会发布 Release。桌面进程在安装前要求它启动的 Gateway 正常停止，安装后重新启动。OS 登录自启动、正式签名公证以及安装后健康检查失败时的整包回滚仍需发行测试。
-
-## 目录
-
-```text
-apps/gateway/           Rust 常驻进程、Hook、MCP 和本机页面
-apps/desktop/           Tauri 桌面应用与更新控制
-integrations/codex/     可安装的 Codex 插件
-analysis/skills/        同一个 Agent 按任务加载的三份 Skill
-server/                 API、PostgreSQL 数据模型、Git 发布、Worker
-server/web/app.js       Web 登录态、导航和路由入口
-server/web/admin/       管理端组织、客户账号、知识库权限
-server/web/customer/    客户项目、审批、知识编辑与 Agent 对话
-server/web/shared/      共用登录、API 请求、阅读器与基础样式
-prototypes/             归档的管理端、客户端和 Gateway 静态原型
-tests/                  权限、队列、幂等、版本竞争和发布回归测试
-tests/e2e/              用 Chromium 验证权限、跨页选人、审批发布和知识检索
-```
+设计背景见[知识体系 V2](docs/knowledge-v2-prd.md)和[组织管理 V2.1](docs/org-admin-v2.1-prd.md)。

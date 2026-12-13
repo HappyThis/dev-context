@@ -30,12 +30,35 @@ def wait_for(predicate):
     pytest.fail("Gateway did not reach the expected state")
 
 
-def test_offline_replay_and_multiroot(tmp_path):
+@pytest.fixture
+def binary():
     binary = Path(os.environ.get("CARGO_TARGET_DIR", "apps/gateway/target")) / "debug" / (
         "devcontext-gateway.exe" if os.name == "nt" else "devcontext-gateway"
     )
     if not binary.exists():
         pytest.skip("Build the Rust Gateway before testing IPC")
+    return binary
+
+
+def test_plugin_mcp_tools(binary, tmp_path):
+    result = subprocess.run(
+        [str(binary), "mcp"],
+        env={**os.environ, "DEVCONTEXT_GATEWAY_HOME": str(tmp_path)},
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=True,
+    )
+    schemas = {t["name"]: t["inputSchema"] for t in json.loads(result.stdout)["result"]["tools"]}
+    assert set(schemas) == {"read_knowledge", "write_knowledge", "search_archive"}
+    assert all("project" in schema["required"] for schema in schemas.values())
+    assert set(schemas["write_knowledge"]["properties"]["action"]["enum"]) == {
+        "write", "delete", "archive", "restore"
+    }
+
+
+def test_offline_replay_and_multiroot(binary, tmp_path):
     captures = []
     online = threading.Event()
     revoked = threading.Event()
