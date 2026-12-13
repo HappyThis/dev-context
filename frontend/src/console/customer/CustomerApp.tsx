@@ -55,7 +55,7 @@ interface CustomerAppProps {
 
 const INSTALL_PROMPT = `请从 https://github.com/HappyThis/dev-context/releases 获取最高正式版本 client-v 的本机安装包，
 安装 DevContext 客户端，将 DEVCONTEXT_API 设为 ${location.origin} 并启动客户端。
-通过配套 Gateway 的 check-updates <客户端版本号> 和 update-plugin <插件版本号> 命令安装最新正式版 Codex 插件并验证版本。
+如需内部 CA，请使用管理员提供并核验的证书设置 DEVCONTEXT_CA_CERT。通过客户端的「检查更新」安装 Codex 插件，并核对版本。
 如果尚未发布，请按仓库 README 从源码构建并用 scripts/install_plugin.py 安装。
 让我核对设备码、授权并检查 /hooks，提醒我重启 Codex。`;
 
@@ -86,6 +86,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
   const [onlyPending, setOnlyPending] = useState(false);
 
   const [knowledge, setKnowledge] = useState<KnowledgeFiles>({ head: "", files: {} });
+  const [knowledgeError, setKnowledgeError] = useState("");
   const [projectLoading, setProjectLoading] = useState(false);
 
   const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgressState | null>(null);
@@ -108,10 +109,14 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
   const [pwBusy, setPwBusy] = useState(false);
   const [pwError, setPwError] = useState("");
 
+  const projectRequest = useRef(0);
   const loadProjects = useCallback(async () => {
+    const request = ++projectRequest.current;
     const list = await apiFetch<ProjectSummary[]>("/projects", "GET", undefined, "customer");
-    setProjects(list);
-    setProjectsLoaded(true);
+    if (request === projectRequest.current) {
+      setProjects(list);
+      setProjectsLoaded(true);
+    }
     return list;
   }, []);
 
@@ -129,7 +134,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
   const canApprove = Boolean(activeProject?.can_approve);
   const canAnalyzeProject = canApprove && !isNonRepoProject;
   const showReportTab = isReportTab && !isNonRepoProject;
-  const activeGrant: WriteGrant | null = knowledge.active_grant ?? activeProject?.active_grant ?? null;
+  const activeGrant: WriteGrant | null = activeProject?.active_grant ?? null;
 
   // Live countdown ticker whenever a temporary write grant is active.
   useEffect(() => {
@@ -153,8 +158,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
       if (running || document.hidden) return;
       running = true;
       try {
-        const list = await apiFetch<ProjectSummary[]>("/projects", "GET", undefined, "customer");
-        setProjects(list);
+        await loadProjects();
       } catch {
         // ignore silent poll errors
       } finally {
@@ -169,7 +173,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
       window.removeEventListener("focus", check);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [displayedAccess]);
+  }, [displayedAccess, loadProjects]);
 
   const closeStream = useCallback(() => {
     streamRef.current?.close();
@@ -185,6 +189,12 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
       const expectedProject = currentProjectRef.current;
       const source = new EventSource(`/api/runs/${runId}/stream`);
       streamRef.current = source;
+      source.onerror = () => {
+        if (streamRef.current !== source || source.readyState !== EventSource.CLOSED) return;
+        closeStream();
+        notify("分析进度连接已中断，请刷新查看最新状态", "error");
+        void loadProjects().catch(() => {});
+      };
 
       source.addEventListener("access-revoked", () => {
         source.close();
@@ -254,7 +264,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
             await loadProjects();
             const count = run.suggestions?.length ?? 0;
             notify(
-              count > 0 ? `分析完成，生成 ${count} 条待审批原子建议` : "分析完成，未发现需要新增的仓库外知识",
+              count > 0 ? `分析完成，生成 ${count} 条待审批的知识建议` : "分析完成，未发现需要新增的仓库外知识",
               "success",
             );
             setRefreshTick((t) => t + 1);
@@ -262,10 +272,8 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
             return;
           }
           if (run.status === "failed" || run.status === "incomplete") {
-            notify(
-              run.status === "incomplete" ? "分析超时或达到轮次上限，请稍后重试" : "分析任务失败，请检查模型配置或运行记录",
-              "error",
-            );
+            notify(run.failure_message || "分析未完成，请查看本次分析记录", "error");
+            location.hash = `#project/${expectedProject}/report/${run.id}`;
           }
           setRefreshTick((t) => t + 1);
         } catch (err) {
@@ -283,6 +291,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
     }
     let cancelled = false;
     setProjectLoading(true);
+    setKnowledgeError("");
     (async () => {
       try {
         const k = await apiFetch<KnowledgeFiles>(
@@ -294,11 +303,12 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
         if (cancelled) return;
         setKnowledge(k);
         if (activeProject.active_run && !streamRef.current) {
-          watchRun(activeProject.active_run);
+          watchRun(activeProject.active_run, activeProject.in_progress_run?.status === "applying" ? "applying" : "queued");
         }
       } catch (err) {
         if (!cancelled) {
-          notify(err instanceof Error ? err.message : "加载项目知识失败", "error");
+          setKnowledge({ files: {} });
+          setKnowledgeError(err instanceof Error ? err.message : "加载知识失败");
         }
       } finally {
         if (!cancelled) setProjectLoading(false);
@@ -309,7 +319,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
     };
   }, [area, projectId, activeProject?.id, activeProject?.head, activeProject?.active_run, refreshTick, closeStream, watchRun, notify]);
 
-  useEffect(() => () => closeStream(), [closeStream]);
+  useEffect(() => () => closeStream(), [closeStream, projectId]);
 
   async function triggerAnalyze() {
     if (!activeProject || analysisProgress) return;
@@ -504,16 +514,17 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
                 <Laptop className="h-5 w-5" aria-hidden="true" />
               </span>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--dc-ink)]">连接本机 Codex 与 Gateway</h2>
+                <h2 className="text-[16px] font-semibold text-[var(--dc-ink)]">连接 Codex 与 DevContext</h2>
                 <p className="mt-1 text-[13.5px] text-[var(--dc-muted)]">
-                  在开发电脑的 Codex 中执行以下安装提示词，完成后到 Gateway 核对设备码并授权。需要整理知识库时，由准入审批人在工作台开启限时授权即可通过本机 Agent 直接整理。
+                  复制下方提示词，粘贴到开发电脑上的 Codex。安装后打开 DevContext 核对设备码，在浏览器中确认授权，再重启 Codex。
                 </p>
               </div>
             </div>
             <textarea
+              aria-label="安装提示词"
               id="install-prompt"
               readOnly
-              rows={4}
+              rows={7}
               value={INSTALL_PROMPT}
               className="mt-4 w-full rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--dc-ink-secondary)]"
             />
@@ -540,10 +551,13 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
                 rel="noreferrer"
                 className="inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-[var(--dc-line)] bg-[var(--dc-surface)] px-3.5 text-[13px] font-medium text-[var(--dc-ink-secondary)] no-underline hover:bg-[var(--dc-surface-subtle)]"
               >
-                <span>打开本机 Gateway</span>
+                <span>查看本机状态</span>
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
             </div>
+            <p className="mt-4 border-t border-[var(--dc-line-subtle)] pt-3 text-xs leading-relaxed text-[var(--dc-muted)]">
+              后续可在桌面客户端的「检查更新」中分别更新客户端和插件。若使用内部证书，请先向管理员获取并核对 CA 证书。
+            </p>
           </div>
         </section>
       )}
@@ -862,6 +876,7 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
               {showReportTab ? (
                 canApprove ? (
                   <ApprovalView
+                    key={activeProject.id}
                     project={activeProject}
                     requestedRunId={parts[3] || null}
                     onApproved={async () => {
@@ -884,6 +899,11 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
                 )
               ) : projectLoading ? (
                 <div className="h-[520px] animate-pulse rounded-[14px] bg-[var(--dc-wash)]" />
+              ) : knowledgeError ? (
+                <section role="alert" className="flex items-center gap-3 p-5 text-sm">
+                  {knowledgeError}
+                  <Button size="sm" onClick={() => setRefreshTick(v => v + 1)}>重新加载</Button>
+                </section>
               ) : (
                 <LibraryReader
                   paths={knowledgePaths}

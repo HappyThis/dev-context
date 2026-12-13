@@ -250,5 +250,10 @@ def test_version_overview(console_url, client, monkeypatch):
                 region.get_by_label("只看待更新").check()
                 pw.expect(region).to_contain_text(member["email"])
                 pw.expect(region).not_to_contain_text("unknown@example.test")
+                page.set_viewport_size({"width": 390, "height": 844})
+                table = region.locator("table")
+                pw.expect(table).to_be_visible()
+                assert table.evaluate("el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth + 1")
+                page.set_viewport_size({"width": 1280, "height": 800})
         finally:
             browser.close()

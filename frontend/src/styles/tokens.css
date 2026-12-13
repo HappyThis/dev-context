@@ -624,3 +624,58 @@ body.dc-desktop[data-theme="dark"] .dc-toast {
     scroll-behavior: auto !important;
   }
 }
+
+/* Tables are also used beside a fixed navigation rail. Adapt to the actual panel width. */
+.dc-management {
+  container-type: inline-size;
+}
+@container (max-width: 680px) {
+  .dc-org-tabs {
+    width: 100%;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .dc-org-tabs button {
+    white-space: nowrap;
+  }
+  .dc-responsive-table, .dc-responsive-table tbody {
+    display: block;
+    width: 100%;
+  }
+  .dc-responsive-table thead {
+    display: none;
+  }
+  .dc-responsive-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.55rem;
+    padding: 0.9rem;
+  }
+  .dc-responsive-table tbody td {
+    display: block;
+    min-width: 0;
+    padding: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    text-align: left;
+  }
+  .dc-responsive-table tbody td:last-child > div {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .dc-versions tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dc-versions td:first-child {
+    grid-column: 1 / -1;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .dc-versions td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11px;
+    margin-bottom: 2px;
+    color: var(--dc-muted);
+  }
+}

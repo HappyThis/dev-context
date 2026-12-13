@@ -688,8 +688,8 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                         <div className="h-10 animate-pulse rounded-[8px] bg-[var(--dc-wash)]" />
                       </div>
                     ) : users.length ? (
-                      <div className="md:max-h-[400px] md:overflow-y-auto" role="region" aria-label="客户账号列表">
-                        <table className="w-full border-collapse text-left text-[13px] md:table-fixed">
+                      <div className="dc-management md:max-h-[400px] md:overflow-y-auto" role="region" aria-label="客户账号列表">
+                        <table className="dc-responsive-table w-full border-collapse text-left text-[13px] md:table-fixed">
                           <thead className="hidden md:table-header-group">
                             <tr className="sticky top-0 z-10 border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] text-[11.5px] text-[var(--dc-muted)]">
                               <th className="w-[42%] px-5 py-2.5 font-medium">登录邮箱</th>
@@ -792,8 +792,8 @@ export function AdminApp({ account, onLogout }: AdminAppProps) {
                           <div className="h-12 animate-pulse rounded-[8px] bg-[var(--dc-wash)]" />
                         </div>
                       ) : libraries.length ? (
-                        <div className="md:max-h-[460px] md:overflow-y-auto" role="region" aria-label="知识库列表">
-                          <table className="w-full border-collapse text-left text-[13px] md:table-fixed" aria-labelledby="reviewers-heading">
+                        <div className="dc-management md:max-h-[460px] md:overflow-y-auto" role="region" aria-label="知识库列表">
+                          <table className="dc-responsive-table w-full border-collapse text-left text-[13px] md:table-fixed" aria-labelledby="reviewers-heading">
                             <thead className="hidden md:table-header-group">
                               <tr className="sticky top-0 z-10 border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] text-[11.5px] text-[var(--dc-muted)]">
                                 <th className="w-[44%] px-5 py-2.5 font-medium">知识库</th>

@@ -69,7 +69,7 @@ Compose 启动 PostgreSQL、FastAPI 和 Worker。初始管理员账号为 `admin
 
 - 正式部署使用 HTTPS 反向代理转发到 `127.0.0.1:17865`，设置 `DEVCONTEXT_HTTPS=1`。员工电脑上将 `DEVCONTEXT_API` 指向该 HTTPS 地址。私有 CA 环境可用 `DEVCONTEXT_CA_CERT` 指定已核验的 PEM 文件。
 - Worker 使用 OpenAI Agents SDK。默认模型为 `gpt-6.2-sol`，推理强度为 `high`，阶段一上下文压缩阈值为 100000 tokens，可在 `.env` 配置。阶段一最多 20 轮、300 秒。阶段二每次最多 4 轮、300 秒，文档校验失败时总计最多尝试 3 次。
-- 注意容量覆盖顺序。服务端优先读取环境变量 `DEVCONTEXT_KNOWLEDGE_BYTES`，随后才读取单库和组织设置。当前 `compose.yaml` 默认仅给 API 传入 65536。要使用组织和单库设置，请在部署配置中移除该覆盖项，确保 API 与 Worker 使用一致的容量来源。
+- API 与 Worker 默认先读取单库容量，再读取组织设置。只有显式设置 `DEVCONTEXT_KNOWLEDGE_BYTES` 时才统一覆盖这两项。
 - 轨迹可能含有敏感业务信息。上线前应确认采集范围、存储权限和模型使用范围。知识写入时的凭据检查不代表原始轨迹已经脱敏。
 
 ## 构建并安装本机插件

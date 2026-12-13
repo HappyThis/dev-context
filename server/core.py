@@ -51,8 +51,22 @@ def connect():
     return psycopg.connect(os.environ.get("DATABASE_URL", ""), row_factory=dict_row)
 
 
+def analysis_failure_message(message, status=None):
+    """Convert provider diagnostics into safe, actionable text for project reviewers."""
+    text = str(message).lower()
+    if any(term in text for term in ("no credits remaining", "insufficient_quota", "exceeded your current quota", "模型服务额度不足")):
+        return "模型服务额度不足，请联系平台管理员补充额度。"
+    if status in (401, 403) or "模型服务授权失败" in text:
+        return "模型服务授权失败，请联系平台管理员检查服务端配置。"
+    if status == 429 or "模型服务繁忙" in text:
+        return "模型服务繁忙，请稍后重试。"
+    if "timeout" in text or "超时" in text:
+        return "模型响应超时，请稍后重试。"
+    return "本次分析未能完成，请稍后重试。若仍然失败，请联系平台管理员检查服务日志。"
+
+
 def knowledge_limit():
-    return int(os.getenv("DEVCONTEXT_KNOWLEDGE_BYTES", str(DEFAULT_KNOWLEDGE_BYTES)))
+    return int(os.getenv("DEVCONTEXT_KNOWLEDGE_BYTES") or DEFAULT_KNOWLEDGE_BYTES)
 
 
 def project_knowledge_limit(db, project: dict) -> int | None:

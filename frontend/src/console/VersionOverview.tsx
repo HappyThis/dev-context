@@ -39,11 +39,11 @@ export function VersionOverview({ org }: { org?: string }) {
   const members = report?.accounts || [];
   const version = (m: Member, p: Product) => m[p] || (!m.reported_at ? "未上报" : !m.plugin_known ? "检测失败" : "未安装");
   const needsUpdate = (m: Member, p: Product) => !!m[p] && behind(m[p], report?.latest[p]?.version);
-  const visible = members.filter(m => !pending || products.some(p => needsUpdate(m, p)));
-  return <section aria-label="版本统计" className="space-y-4 text-[13px]">
+  const visible = members.filter(m => !pending || !products.some(p => report?.latest[p]) || products.some(p => needsUpdate(m, p)));
+  return <section aria-label="版本统计" className="dc-management space-y-4 text-[13px]">
     <div className="flex items-center justify-between gap-4">
-      <p className="text-[var(--dc-muted)]">按启用成员最近一次上报统计 · {members.filter(m => m.reported_at).length}/{members.length} 人已上报</p>
-      <button onClick={() => setRefresh(r => r + 1)} className="inline-flex items-center gap-1.5 text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"><RefreshCw size={14} /> 刷新</button>
+      <p className="text-[var(--dc-muted)]">{report && <><strong className="font-medium text-[var(--dc-ink)]">{members.filter(m => m.reported_at).length}/{members.length} 人已上报</strong><span className="hidden sm:inline"> · 按启用成员最近一次上报统计</span></>}</p>
+      <button onClick={() => setRefresh(r => r + 1)} disabled={!report && !error} className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[var(--dc-muted)] hover:text-[var(--dc-ink)]"><RefreshCw size={14} /> 刷新</button>
     </div>
     {error && <p role="alert">{error}</p>}
     {!report && !error && <p>正在读取版本信息…</p>}
@@ -56,24 +56,24 @@ export function VersionOverview({ org }: { org?: string }) {
           members.forEach(m => counts.set(version(m,p), (counts.get(version(m,p)) || 0) + 1));
           return <div key={p} className="rounded-xl border border-[var(--dc-line)] bg-[var(--dc-surface)] p-4">
             <div className="flex justify-between gap-2 font-semibold"><span>{p === "client" ? "客户端" : "Codex 插件"}</span>
-              <span>{latest ? "最新 v" + latest : report.latest.stale ? "暂不可用" : "暂无发布"}</span></div>
+              <span className="text-xs font-medium text-[var(--dc-muted)]">{latest ? "最新 v" + latest : report.latest.stale ? "暂不可用" : "暂无正式发布"}</span></div>
             {latest && <p className="mt-2">最新版本 {members.filter(m => m[p] === latest).length} 人 · 待更新 {members.filter(m => needsUpdate(m,p)).length} 人</p>}
             <div className="mt-3 flex flex-wrap gap-1.5">{Array.from(counts).map(([v,n]) =>
               <span key={v} className="rounded-md bg-[var(--dc-wash)] px-2 py-1 text-xs tabular-nums">{v} · {n} 人</span>)}</div>
           </div>;
         })}
       </div>
-      <label className="inline-flex items-center gap-2"><input type="checkbox" checked={pending} onChange={e => setPending(e.target.checked)} />只看待更新</label>
+      {products.some(p => report.latest[p]) && <label className="inline-flex items-center gap-2"><input type="checkbox" checked={pending} onChange={e => setPending(e.target.checked)} />只看待更新</label>}
       <div className="max-h-[360px] overflow-auto rounded-xl border border-[var(--dc-line)]">
-        <table className="w-full whitespace-nowrap text-left text-xs">
+        <table className="dc-responsive-table dc-versions w-full whitespace-nowrap text-left text-xs">
           <thead className="sticky top-0 bg-[var(--dc-surface-subtle)] text-[var(--dc-muted)]"><tr>
             {["成员", "平台", "客户端", "Codex 插件", "上报时间"].map(t => <th key={t} className="px-4 py-2.5 font-medium">{t}</th>)}
           </tr></thead>
           <tbody>{visible.map(m => <tr key={m.email} className="border-t border-[var(--dc-line-subtle)]">
-            <td className="px-4 py-3">{m.email}</td><td className="px-4">{m.platform || "—"}</td>
-            {products.map(p => <td key={p} className="px-4 tabular-nums">{version(m,p)}
+            <td className="px-4 py-3">{m.email}</td><td className="px-4" data-label="平台">{m.platform?.replace("windows-x86_64","Windows x64").replace("darwin-aarch64","macOS ARM").replace("darwin-x86_64","macOS Intel") || "—"}</td>
+            {products.map(p => <td key={p} className="px-4 tabular-nums" data-label={p === "client" ? "客户端" : "插件"}>{version(m,p)}
               {needsUpdate(m,p) && <span className="ml-2 text-amber-600">待更新</span>}</td>)}
-            <td className="px-4">{m.reported_at ? new Date(m.reported_at).toLocaleString() : "—"}</td>
+            <td className="px-4" data-label="上报时间">{m.reported_at ? new Date(m.reported_at).toLocaleString() : "—"}</td>
           </tr>)}</tbody>
         </table>
         {!visible.length && <p className="p-5 text-center text-[var(--dc-muted)]">暂无匹配成员</p>}

@@ -1,6 +1,7 @@
 name: devcontext
 
 x-backend-environment: &backend-environment
+  DEVCONTEXT_KNOWLEDGE_BYTES: ${DEVCONTEXT_KNOWLEDGE_BYTES:-}
   PGHOST: db
   PGDATABASE: devcontext
   PGUSER: devcontext
@@ -40,7 +41,6 @@ services:
       <<: *backend-environment
       DEVCONTEXT_ADMIN_PASSWORD: ${DEVCONTEXT_ADMIN_PASSWORD:-}
       DEVCONTEXT_HTTPS: ${DEVCONTEXT_HTTPS:-0}
-      DEVCONTEXT_KNOWLEDGE_BYTES: ${DEVCONTEXT_KNOWLEDGE_BYTES:-65536}
     ports: ["127.0.0.1:17865:17865"]
     volumes:
       - *knowledge-files

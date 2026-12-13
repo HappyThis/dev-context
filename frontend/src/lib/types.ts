@@ -207,6 +207,8 @@ export type RunStatus =
   | "superseded";
 
 export interface AnalysisRun {
+  event_count: number;
+  failure_message?: string;
   id: string;
   project: string;
   kind: "analysis";

@@ -1102,3 +1102,77 @@ def test_org_admin_precreate_project_and_custom_capacity_limits(client, monkeypa
     )
     assert ok.status_code == 200, ok.text
     assert ok.json()["limit"] == 65536
+
+
+def test_analysis_failure_is_safe_and_counts_only_project_events(client):
+    assert client.get("/api/session?console=customer").json() is None
+    assert client.get("/api/me?console=customer").status_code == 401
+    admin = auth(client, "admin@localhost", "integration-password")
+    org, user = tenant(client, admin, "count-scope")
+    for name in ("other", "target"):
+        client.post("/api/traces", headers=user, json=dict(
+            remotes=[f"https://example.test/demo/{name}.git"], body={"prompt": "one"},
+            kind="UserPromptSubmit", event_id=name, session_id=name, occurred_at="2026-12-04T12:00:00Z",
+        )).raise_for_status()
+    project = next(row["id"] for row in client.get("/api/projects", headers=user).json()
+                   if row["remote"].endswith("/target"))
+    assign_reviewer(client, admin, org, project, user)
+    endpoint = f"/api/projects/{project}"
+    assert client.get(endpoint + "/runs", headers=user).json() == []
+    run = client.post(endpoint + "/analyze", headers=user).json()["id"]
+
+    def unavailable(_):
+        raise RuntimeError("You have no credits remaining. private-provider-details")
+
+    assert worker.once(unavailable)
+    result = client.get("/api/runs/" + run, headers=user).json()
+    assert result["status"] == "failed" and result["event_count"] == 1
+    assert "额度不足" in result["failure_message"]
+    with core.connect() as db:
+        records = db.execute("SELECT body FROM run_events WHERE run=%s", (run,)).fetchall()
+    assert records and "private-provider-details" not in str(records)
+    with core.connect() as db:
+        db.execute(
+            "UPDATE run_events SET body=body || jsonb_build_object('message', %s::text) WHERE run=%s AND body->>'type'='agent.failed'",
+            ("You have no credits remaining. legacy-upstream-details", run),
+        )
+    for suffix in ("/events", "/stream"):
+        events = client.get("/api/runs/" + run + suffix, headers=user)
+        events.raise_for_status()
+        assert "agent.failed" in events.text and "legacy-upstream-details" not in events.text
+
+
+def test_archive_and_restore_never_overwrite_another_document(client):
+    admin = auth(client, "admin@localhost", "integration-password")
+    org, user = tenant(client, admin, "archive-conflict")
+    remote = "https://example.test/demo/archive.git"
+    client.post("/api/traces", headers=user, json=dict(
+        remotes=[remote], body={"prompt": "one"}, kind="UserPromptSubmit",
+        event_id="1", session_id="1", occurred_at="2026-12-04T12:00:00Z",
+    )).raise_for_status()
+    project = next(row["id"] for row in client.get("/api/projects", headers=user).json()
+                   if row["remote"].endswith("/archive"))
+    assign_reviewer(client, admin, org, project, user)
+    endpoint = f"/api/projects/{project}"
+    client.post(endpoint + "/write-grant", headers=user, json={"duration_minutes": 15}).raise_for_status()
+    path = "runtime/old-campaign-ops.md"
+    archived = "archive/" + path
+
+    def change(action, target, **fields):
+        return client.post("/api/knowledge/write", headers=user,
+                           json=dict(project=remote, action=action, path=target, **fields))
+
+    original = skill_doc("old-campaign-ops", "活动发布运维记录", "# 旧活动运维")
+    updated = skill_doc("old-campaign-ops", "新活动发布运维记录", "# 新活动运维")
+    change("write", path, markdown=original).raise_for_status()
+    change("archive", path, reason="到期").raise_for_status()
+    change("write", path, markdown=updated).raise_for_status()
+    assert change("archive", path, reason="到期").status_code == 409
+    assert change("restore", archived).status_code == 409
+    client.delete(endpoint + "/write-grant", headers=user).raise_for_status()
+    for action, target in [("archive", path), ("restore", archived)]:
+        response = client.post(endpoint + "/" + action, headers=user, json={"path": target})
+        assert response.status_code == 409, response.text
+    for target, expected in [(path, updated), (archived, original)]:
+        result = client.get("/api/knowledge/files", headers=user, params={"project": remote, "path": target})
+        assert result.json()["markdown"] == expected

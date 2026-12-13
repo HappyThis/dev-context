@@ -464,6 +464,9 @@ def validate_apply_operations(
                 errors.append(f"归档 `{path}` 缺少归档原因 `reason`")
                 continue
             arch_path = to_archive_path(path)
+            if arch_path in current_docs:
+                errors.append(f"归档区已有同名文档 {arch_path}，不能覆盖")
+                continue
             git_changes[path] = None
             git_changes[arch_path] = active[path]
             archived_records.append((arch_path, reason))

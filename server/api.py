@@ -24,6 +24,7 @@ from .core import (
     MIN_KNOWLEDGE_BYTES,
     ROOT,
     active_docs,
+    analysis_failure_message,
     active_knowledge_bytes,
     archive_docs,
     build_manifest,
@@ -281,6 +282,16 @@ def poll_device(body: DevicePoll):
 @api.get("/api/me")
 def me(request: Request, console: Console | None = None):
     return user(request, console, renew_device=False)
+
+
+@api.get("/api/session")
+def console_session(request: Request, console: Console):
+    try:
+        return user(request, console, renew_device=False)
+    except HTTPException as error:
+        if error.status_code == 401:
+            return None
+        raise
 
 
 @api.get("/api/orgs")
@@ -827,6 +838,8 @@ def manual_archive(id: UUID, body: ArchiveActionRequest, u=Depends(customer)):
         if body.path not in docs:
             raise HTTPException(404, "文档不存在")
         arch_path = to_archive_path(body.path)
+        if arch_path in docs:
+            raise HTTPException(409, "归档区已有同名文档，请先整理后再归档")
         reason = (body.reason or "").strip() or "人工归档"
         changes = {body.path: None, arch_path: docs[body.path]}
         head = publish(id, p["head"], changes, f"Archive {body.path} by {u['email']}: {reason}")
@@ -867,6 +880,8 @@ def manual_restore(id: UUID, body: RestoreActionRequest, u=Depends(customer)):
         docs = files_at(id, p["head"])
         if arch_path not in docs:
             raise HTTPException(404, "归档文档不存在")
+        if active_path in docs:
+            raise HTTPException(409, "常用区已有同名文档，请先整理后再恢复")
         merged = dict(docs)
         merged.pop(arch_path, None)
         merged[active_path] = docs[arch_path]
@@ -1382,6 +1397,8 @@ def write_knowledge(body: KnowledgeWrite, u=Depends(customer)):
             arch_path = to_archive_path(body.path)
             reason = (body.reason or "").strip() or f"通过临时授权归档（{u['email']}）"
             changes[body.path] = None
+            if arch_path in docs:
+                raise HTTPException(409, "归档区已有同名文档，请先整理后再归档")
             changes[arch_path] = docs[body.path]
             archive_insert = (arch_path, reason)
             unpin_path = body.path
@@ -1391,6 +1408,8 @@ def write_knowledge(body: KnowledgeWrite, u=Depends(customer)):
             if arch_path not in docs:
                 raise HTTPException(404, "要恢复的归档文档不存在")
             changes[arch_path] = None
+            if active_path in docs:
+                raise HTTPException(409, "常用区已有同名文档，请先整理后再恢复")
             changes[active_path] = docs[arch_path]
             archive_delete = arch_path
 
@@ -1511,17 +1530,41 @@ def scoped_run(c, run, org, actor):
 @api.get("/api/runs/{run}")
 def report(run: UUID, u=Depends(customer)):
     with connect() as c:
-        return scoped_run(c, run, u["org"], u["id"])
+        row = scoped_run(c, run, u["org"], u["id"])
+        row["event_count"] = c.execute(
+            "SELECT count(*) AS n FROM event_projects WHERE project=%s AND seq>%s AND seq<=%s",
+            (row["project"], row["start_seq"], row["end_seq"]),
+        ).fetchone()["n"]
+        if row["status"] in ("failed", "incomplete"):
+            last = c.execute(
+                """SELECT body FROM run_events WHERE run=%s
+                   AND body->>'type' IN ('agent.failed','agent.incomplete')
+                   ORDER BY seq DESC LIMIT 1""", (run,),
+            ).fetchone()
+            detail = last["body"] if last else {}
+            row["failure_message"] = (
+                "分析超时或达到轮次上限，请稍后重试。" if row["status"] == "incomplete"
+                else analysis_failure_message(detail.get("message"), detail.get("http_status"))
+            )
+        return row
+
+
+def public_run_event(body):
+    # Previously persisted provider errors may contain raw upstream payloads.
+    if body.get("type") in {"agent.failed", "agent.incomplete"}:
+        return {**body, "message": analysis_failure_message(body.get("message"), body.get("http_status"))}
+    return body
 
 
 @api.get("/api/runs/{run}/events")
 def progress(run: UUID, after: int = 0, u=Depends(customer)):
     with connect() as c:
         scoped_run(c, run, u["org"], u["id"])
-        return c.execute(
+        events = c.execute(
             "SELECT seq,body FROM run_events WHERE run=%s AND seq>%s ORDER BY seq LIMIT 500",
             (run, after),
         ).fetchall()
+        return [{**event, "body": public_run_event(event["body"])} for event in events]
 
 
 @api.get("/api/projects/{id}/runs")
@@ -1727,7 +1770,7 @@ def stream(run: UUID, request: Request, after: int = 0, u=Depends(customer)):
                 ).fetchall()
             for row in rows:
                 cursor = row["seq"]
-                yield f"id: {cursor}\ndata: {json.dumps(row['body'])}\n\n"
+                yield f"id: {cursor}\ndata: {json.dumps(public_run_event(row['body']))}\n\n"
             if len(rows) < 100 and r["status"] not in {"queued", "running", "applying"}:
                 yield "event: end\ndata: " + json.dumps(r["status"]) + "\n\n"
                 return

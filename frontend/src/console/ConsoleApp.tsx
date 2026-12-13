@@ -19,7 +19,7 @@ function ConsoleShell() {
     let cancelled = false;
     (async () => {
       try {
-        const me = await apiFetch<SessionAccount>("/me", "GET", undefined, scope);
+        const me = await apiFetch<SessionAccount | null>("/session", "GET", undefined, scope);
         if (!cancelled) setAccount(me);
       } catch {
         if (!cancelled) setAccount(null);

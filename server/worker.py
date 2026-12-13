@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 from .agent import AgentResult, MAX_APPLY_ATTEMPTS, record, run_agent, run_apply_agent
 from .core import (
     KNOWLEDGE_CATEGORIES,
+    analysis_failure_message,
     connect,
     detect_secret,
     files_at,
@@ -172,7 +173,7 @@ def _run_stage1(run, analyzer):
         detail = {
             "type": "agent." + status,
             "error": type(error).__name__,
-            "message": str(error)[:240],
+            "message": analysis_failure_message(error, getattr(error, "status_code", None)),
         }
         if getattr(error, "status_code", None) is not None:
             detail["http_status"] = error.status_code
@@ -306,7 +307,10 @@ def _run_stage2(run, applier=None):
             )
         raise
     except Exception as error:
-        message = str(error)[:500] or type(error).__name__
+        message = (
+            str(error)[:500] if type(error) is ValueError and not detect_secret(str(error))
+            else analysis_failure_message(error, getattr(error, "status_code", None))
+        )
         with connect() as db:
             db.execute(
                 """UPDATE runs

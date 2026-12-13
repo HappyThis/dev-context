@@ -14,7 +14,7 @@ export interface AnalysisProgressState {
 const STEPS: { key: AnalysisProgressState["stage"]; label: string }[] = [
   { key: "bootstrap", label: "汇总新增会话" },
   { key: "investigating", label: "查证轨迹与知识" },
-  { key: "verifying", label: "产出原子审批单" },
+  { key: "verifying", label: "生成知识建议" },
 ];
 
 const STAGE_ORDER: Record<AnalysisProgressState["stage"], number> = {
@@ -57,12 +57,12 @@ export function AnalysisProgressBar({ state }: { state: AnalysisProgressState })
             </div>
             <p className="mt-0.5 text-[12px] text-[var(--dc-muted)]">
               {state.stage === "applying"
-                ? "阶段 2 应用 Agent 正在合稿、校验 Frontmatter 并原子提交 Git Commit…"
+                ? "正在整理通过的建议，校验文档并提交到知识库…"
                 : state.stage === "queued"
-                  ? "任务已入队，等待分析 Worker 领取…"
+                  ? "已加入分析队列，等待处理…"
                   : state.checkedTotal
-                    ? `已核查 ${state.checkedTotal} 条事件原文，正在提炼仓库外原子知识项`
-                    : "正在读取第 0 层会话地图与知识大纲…"}
+                    ? `已核查 ${state.checkedTotal} 条事件原文，正在提炼可复用的知识`
+                    : "正在汇总新增会话并读取已有知识…"}
             </p>
           </div>
         </div>

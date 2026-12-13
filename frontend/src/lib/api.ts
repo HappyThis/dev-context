@@ -27,7 +27,7 @@ export async function apiFetch<T>(
   scope?: ConsoleScope,
 ): Promise<T> {
   const effectiveScope = scope ?? detectConsoleScope();
-  const query = ["/login", "/me", "/logout"].includes(path)
+  const query = ["/login", "/me", "/logout", "/session"].includes(path)
     ? `?console=${effectiveScope}`
     : "";
 

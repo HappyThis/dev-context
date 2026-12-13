@@ -399,13 +399,13 @@ export function OrgAdminView({
   const defaultKb = bytesToKb(overview.org.default_knowledge_bytes);
 
   return (
-    <div className="dc-animate-in space-y-5">
+    <div className="dc-animate-in dc-management space-y-5">
       {/* 极简二级底划线切换条 */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--dc-line-subtle)]">
-        <nav aria-label="组织管理分区" className="-mb-px flex items-center gap-6">
+        <nav aria-label="组织管理分区" className="dc-org-tabs -mb-px flex items-center gap-6">
           <button
             type="button"
-            onClick={() => setTab("libraries")}
+            aria-label="知识库与权限" onClick={() => setTab("libraries")}
             className={`relative inline-flex items-center gap-1.5 pb-2.5 text-[13.5px] transition-colors cursor-pointer ${
               tab === "libraries"
                 ? "font-semibold text-[var(--dc-ink)] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:rounded-full after:bg-[var(--dc-ink)]"
@@ -413,14 +413,14 @@ export function OrgAdminView({
             }`}
           >
             <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>知识库与权限</span>
+            <span className="max-sm:hidden">知识库与权限</span><span className="sm:hidden">知识库</span>
             <span className="rounded-full bg-[var(--dc-wash)] px-1.5 py-0.2 font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
               {overview.libraries.length}
             </span>
           </button>
           <button
             type="button"
-            onClick={() => setTab("members")}
+            aria-label="成员与管理员" onClick={() => setTab("members")}
             className={`relative inline-flex items-center gap-1.5 pb-2.5 text-[13.5px] transition-colors cursor-pointer ${
               tab === "members"
                 ? "font-semibold text-[var(--dc-ink)] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:rounded-full after:bg-[var(--dc-ink)]"
@@ -428,18 +428,18 @@ export function OrgAdminView({
             }`}
           >
             <Users className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>成员与管理员</span>
+            <span className="max-sm:hidden">成员与管理员</span><span className="sm:hidden">成员</span>
             <span className="rounded-full bg-[var(--dc-wash)] px-1.5 py-0.2 font-mono text-[11px] tabular-nums text-[var(--dc-muted)]">
               {overview.accounts.length}
             </span>
           </button>
-          <button type="button" onClick={() => setTab("versions")}
+          <button type="button" aria-label="客户端与插件版本" onClick={() => setTab("versions")}
             className={`pb-2.5 text-[13.5px] cursor-pointer ${tab === "versions" ? "border-b-2 border-[var(--dc-ink)] font-semibold" : "text-[var(--dc-muted)]"}`}>
-            客户端与插件版本
+            <span className="max-sm:hidden">客户端与插件版本</span><span className="sm:hidden">版本</span>
           </button>
         </nav>
 
-        <div className="flex items-center gap-2 pb-2">
+        <div className="flex flex-wrap items-center gap-2 pb-2">
           {tab === "versions" ? null : tab === "libraries" ? (
             <>
               <button
@@ -490,7 +490,7 @@ export function OrgAdminView({
         <div className="overflow-hidden rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface)]">
           {overview.libraries.length ? (
             <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-[13px]">
+              <table className="dc-responsive-table w-full border-collapse text-left text-[13px]">
                 <thead>
                   <tr className="border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] text-[11.5px] text-[var(--dc-muted)]">
                     <th className="w-[36%] px-5 py-2.5 font-medium">知识库</th>
@@ -655,7 +655,7 @@ export function OrgAdminView({
       {tab === "members" && (
         <div className="space-y-3">
           <div className="overflow-hidden rounded-[13px] border border-[var(--dc-line)] bg-[var(--dc-surface)]">
-            <table className="w-full border-collapse text-left text-[13px]">
+            <table className="dc-responsive-table w-full border-collapse text-left text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)] text-[11.5px] text-[var(--dc-muted)]">
                   <th className="w-[38%] px-5 py-2.5 font-medium">成员邮箱</th>
@@ -762,7 +762,7 @@ export function OrgAdminView({
             </table>
           </div>
           <p className="px-1 text-[12px] text-[var(--dc-muted)]">
-            组织管理员自治规则：可提拔普通成员为管理员，满足 2 位及以上启用管理员时可主动退出；管理员之间不可互撤或互停，特殊情况由平台管理员处理。
+            可将成员设为管理员。有其他启用的管理员时，你可以退出管理员身份。调整其他管理员的权限请联系平台管理员。
           </p>
         </div>
       )}

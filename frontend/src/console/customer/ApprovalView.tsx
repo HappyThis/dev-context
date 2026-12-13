@@ -168,9 +168,9 @@ export function ApprovalView({
     return () => {
       cancelled = true;
     };
-  }, [project.id, project.current_run, project.in_progress_run?.status, reloadTick, onNotify]);
+  }, [project.id, project.current_run, project.in_progress_run?.status, requestedRunId, reloadTick, onNotify]);
 
-  const targetRunId = requestedRunId || project.current_run || runs[0]?.id || null;
+  const targetRunId = requestedRunId || runs[0]?.id || project.current_run || null;
 
   useEffect(() => {
     let cancelled = false;
@@ -367,10 +367,10 @@ export function ApprovalView({
   const isNoopReport = Boolean(
     report && items.length === 0 && (report.status === "approved" || report.status === "ready"),
   );
-  const coveredCount = report ? Math.max(0, report.end_seq - report.start_seq) : 0;
+  const coveredCount = report?.event_count ?? 0;
 
   return (
-    <section className="grid min-h-[560px] grid-cols-1 overflow-hidden rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] shadow-[0_1px_4px_rgba(15,23,42,0.03)] md:grid-cols-[268px_minmax(0,1fr)]">
+    <section className="grid grid-cols-1 content-start md:min-h-[420px] md:content-stretch overflow-hidden rounded-[14px] border border-[var(--dc-line)] bg-[var(--dc-surface)] shadow-[0_1px_4px_rgba(15,23,42,0.03)] md:grid-cols-[268px_minmax(0,1fr)]">
       {/* 左栏：分析记录列表 */}
       <aside className="flex flex-col border-b border-[var(--dc-line-subtle)] bg-[var(--dc-surface-subtle)]/75 md:border-b-0 md:border-r">
         <div className="flex items-center justify-between px-3.5 py-3">
@@ -385,6 +385,7 @@ export function ApprovalView({
           </div>
           <button
             type="button"
+            aria-expanded={mobileListOpen}
             onClick={() => setMobileListOpen((v) => !v)}
             className="inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[12px] text-[var(--dc-muted)] hover:bg-[var(--dc-wash)] md:hidden cursor-pointer"
           >
@@ -424,7 +425,8 @@ export function ApprovalView({
                   key={run.id}
                   href={`#project/${project.id}/report/${run.id}`}
                   aria-current={active ? "page" : undefined}
-                  onClick={() => setMobileListOpen(false)}
+                  aria-expanded={mobileListOpen}
+            onClick={() => setMobileListOpen(false)}
                   className={`block rounded-[9px] px-3 py-2.5 no-underline transition-all ${
                     active
                       ? "bg-[var(--dc-surface)] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_0_0_1px_var(--dc-line)]"
@@ -445,7 +447,7 @@ export function ApprovalView({
                   </p>
                   {run.items > 0 && (
                     <div className="mt-1 text-[11px] text-[var(--dc-faint)] tabular-nums">
-                      {run.items} 条原子建议
+                      {run.items} 条知识建议
                     </div>
                   )}
                 </a>
@@ -498,7 +500,7 @@ export function ApprovalView({
             </span>
             <p className="mt-3.5 text-[14px] font-semibold text-[var(--dc-ink)]">还没有分析记录</p>
             <p className="mt-1.5 max-w-[360px] text-[12.5px] leading-relaxed text-[var(--dc-muted)]">
-              本机 Codex 产生新的开发会话后，点击右上角「立即分析」即可提炼原子业务审批清单。
+              有新增开发轨迹时，点击「立即分析」即可生成待审批的知识建议。
             </p>
           </div>
         ) : (
@@ -523,7 +525,6 @@ export function ApprovalView({
                   </Badge>
                 )}
                 <span
-                  title={coveredCount > 0 ? `轨迹序列 #${report.start_seq + 1}–#${report.end_seq}` : undefined}
                   className="text-[12px] text-[var(--dc-muted)] tabular-nums"
                 >
                   {formatDateTime(report.approved_at || report.created)}
@@ -564,7 +565,16 @@ export function ApprovalView({
               </div>
             </div>
 
-            <div className="flex-1 space-y-5 px-6 py-5">
+            <div className="flex-1 space-y-5 p-4 md:px-6 md:py-5">
+              {(report.status === "failed" || report.status === "incomplete") && (
+                <div role="alert" className="flex items-start gap-3 rounded-xl border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-4">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--dc-warning)]" aria-hidden="true" />
+                  <div className="min-w-0 space-y-1.5 text-[13px] leading-relaxed">
+                    <p className="font-semibold">{report.failure_message || "分析未完成，请稍后重试。"}</p>
+                    <p className="text-[var(--dc-muted)]">本次没有修改知识库。问题解决后，可点击「立即分析」处理待分析的轨迹。</p>
+                  </div>
+                </div>
+              )}
               {/* Stage 2 异步入库中提示 */}
               {report.status === "applying" && (
                 <div
@@ -573,7 +583,7 @@ export function ApprovalView({
                 >
                   <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
                   <div>
-                    <div className="font-semibold">正在同步入库（阶段 2 应用 Agent 合稿中）</div>
+                    <div className="font-semibold">正在同步入库（正在整理已通过的建议）</div>
                     <p className="mt-0.5 text-[12px] text-[var(--dc-ink-secondary)]">
                       正在将已批准的 {acceptedCount} 条知识合稿落盘为 1 条 Git Commit，并通过 Frontmatter 与锁定校验…
                     </p>
