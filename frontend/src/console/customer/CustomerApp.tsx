@@ -53,11 +53,27 @@ interface CustomerAppProps {
   onRefreshAccount?: () => Promise<void>;
 }
 
-const INSTALL_PROMPT = `请从 https://github.com/HappyThis/dev-context/releases 获取最高正式版本 client-v 的本机安装包，
-安装 DevContext 客户端，将 DEVCONTEXT_API 设为 ${location.origin} 并启动客户端。
-如需内部 CA，请使用管理员提供并核验的证书设置 DEVCONTEXT_CA_CERT。通过客户端的「检查更新」安装 Codex 插件，并核对版本。
-如果尚未发布，请按仓库 README 从源码构建并用 scripts/install_plugin.py 安装。
-让我核对设备码、授权并检查 /hooks，提醒我重启 Codex。`;
+type InstallReleases = { client: { version: string } | null; plugin: { version: string } | null; stale: boolean };
+
+function installationGuide(latest: InstallReleases) {
+  const repo = "https://github.com/HappyThis/dev-context";
+  const client = latest.client?.version;
+  const plugin = latest.plugin?.version;
+  const missing = [!client && "客户端", !plugin && "插件"].filter(Boolean).join("和");
+  const notice = latest.stale ? "无法确认最新版本，请先核对 GitHub 发布记录。"
+    : missing ? `${missing}尚未正式发布。以下提示词涉及源码安装，需要本机开发环境。也可等待正式包发布。`
+    : `可安装客户端 v${client} 和 Codex 插件 v${plugin}。`;
+  const prompt = [
+    ...(latest.stale ? [`请先在 ${repo}/releases 核对正式版本，如有新版请使用最新正式包。`] : []),
+    client ? `请从 ${repo}/releases/tag/client-v${client} 下载与本机匹配的安装包，安装 DevContext 客户端。`
+      : `请按 ${repo} 的 README 从源码构建并安装 DevContext 客户端。`,
+    `将 DEVCONTEXT_API 设为 ${location.origin}。如需内部 CA，请使用管理员提供并核验的证书设置 DEVCONTEXT_CA_CERT。启动客户端。`,
+    plugin ? `在客户端的「检查更新」中安装 Codex 插件，核对版本 v${plugin}。`
+      : `请按 ${repo} 的 README 使用 scripts/install_plugin.py 安装 Codex 插件。`,
+    "让我核对设备码、授权并检查 /hooks，提醒我重启 Codex。",
+  ].join("\n");
+  return { notice, prompt };
+}
 
 export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerAppProps) {
   const parts = useHashParts();
@@ -100,6 +116,16 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [guide, setGuide] = useState<ReturnType<typeof installationGuide>>();
+  useEffect(() => {
+    if (area !== "setup") return;
+    let active = true;
+    setGuide(undefined);
+    apiFetch<InstallReleases>("/releases")
+      .then(latest => { if (active) setGuide(installationGuide(latest)); })
+      .catch(() => { if (active) setGuide(installationGuide({ client: null, plugin: null, stale: true })); });
+    return () => { active = false; };
+  }, [area]);
   const [pairedSuccess, setPairedSuccess] = useState(false);
   const [pairingBusy, setPairingBusy] = useState(false);
 
@@ -520,21 +546,26 @@ export function CustomerApp({ account, onLogout, onRefreshAccount }: CustomerApp
                 </p>
               </div>
             </div>
+            <p role="status" className="mt-4 rounded-lg bg-[var(--dc-accent-wash)] px-3 py-2 text-[13px] leading-relaxed text-[var(--dc-ink-secondary)]">
+              {guide?.notice ?? "正在查询客户端和插件的发布状态…"}
+            </p>
             <textarea
               aria-label="安装提示词"
               id="install-prompt"
               readOnly
               rows={7}
-              value={INSTALL_PROMPT}
+              value={guide?.prompt ?? ""}
               className="mt-4 w-full rounded-[10px] border border-[var(--dc-line)] bg-[var(--dc-surface-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--dc-ink-secondary)]"
             />
             <div className="mt-4 flex flex-wrap items-center gap-2.5">
               <Button
                 variant="primary"
+                disabled={!guide}
                 icon={copiedPrompt ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                 onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(INSTALL_PROMPT);
+                    if (!guide) return;
+                    await navigator.clipboard.writeText(guide.prompt);
                     setCopiedPrompt(true);
                     notify("已复制安装提示词", "success");
                     setTimeout(() => setCopiedPrompt(false), 2000);

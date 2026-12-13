@@ -255,5 +255,13 @@ def test_version_overview(console_url, client, monkeypatch):
                 pw.expect(table).to_be_visible()
                 assert table.evaluate("el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth + 1")
                 page.set_viewport_size({"width": 1280, "height": 800})
+            page.goto(console_url + "/user/#setup")
+            prompt = page.get_by_label("安装提示词")
+            pw.expect(page.get_by_text("可安装客户端 v0.10.0 和 Codex 插件 v2.2.0。")).to_be_visible()
+            assert "client-v0.10.0" in prompt.input_value() and "install_plugin.py" not in prompt.input_value()
+            page.route("**/api/releases", lambda route: route.fulfill(json={"client": None, "plugin": None, "stale": False}))
+            page.reload()
+            pw.expect(page.get_by_text("客户端和插件尚未正式发布。", exact=False)).to_be_visible()
+            assert "install_plugin.py" in prompt.input_value() and "/releases/tag/" not in prompt.input_value()
         finally:
             browser.close()

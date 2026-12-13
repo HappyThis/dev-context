@@ -36,7 +36,7 @@ export function VersionOverview({ org }: { org?: string }) {
       .catch(err => { if (active) setError(String(err)); });
     return () => { active = false; };
   }, [org, refresh]);
-  const members = report?.accounts || [];
+  const members = [...(report?.accounts || [])].sort((a, b) => Number(!!b.reported_at) - Number(!!a.reported_at));
   const version = (m: Member, p: Product) => m[p] || (!m.reported_at ? "未上报" : !m.plugin_known ? "检测失败" : "未安装");
   const needsUpdate = (m: Member, p: Product) => !!m[p] && behind(m[p], report?.latest[p]?.version);
   const visible = members.filter(m => !pending || !products.some(p => report?.latest[p]) || products.some(p => needsUpdate(m, p)));
