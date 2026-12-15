@@ -47,6 +47,15 @@ description: 修改订单回调前阅读，说明财务系统的对账约定。
 
 `project` 填 Git 远端地址或通用库标识。删除用于已失效的内容，历史 Git 版本仍可追溯。
 
+### 服务端分析 Agent 的知识工具
+
+分析任务入队时固定项目和发起人可读通用库的 Git 版本。每次访问都会重新检查权限。分析建议只针对当前项目。
+
+- `query_knowledge(keywords)` 按任一关键词检索当前项目常用区、归档区和通用库，返回匹配文档总数、路径、描述、命中次数和摘要。每页最多 20 篇。
+- `read_knowledge(path)` 按清单或搜索结果中的路径读取原始 Markdown，例如 `external/payment.md`、`archive/external/payment.md` 或 `@environment/runtime/proxy.md`。
+
+每次工具返回最多 8,000 个序列化字符。出现 `next_offset` 时把它作为 `offset` 传回同一工具继续读取，搜索按文档计，正文按原文字符计。开发端 MCP 仍使用上表中的接口。
+
 ## 启动后端
 
 准备 Docker Engine 26+ 与 Docker Compose v2。从仓库根目录执行。已有部署请保留原有 `.env`。
@@ -69,6 +78,7 @@ Compose 启动 PostgreSQL、FastAPI 和 Worker。初始管理员账号为 `admin
 
 - 正式部署使用 HTTPS 反向代理转发到 `127.0.0.1:17865`，设置 `DEVCONTEXT_HTTPS=1`。员工电脑上将 `DEVCONTEXT_API` 指向该 HTTPS 地址。私有 CA 环境可用 `DEVCONTEXT_CA_CERT` 指定已核验的 PEM 文件。
 - Worker 使用 OpenAI Agents SDK。默认模型为 `gpt-6.2-sol`，推理强度为 `high`，阶段一上下文压缩阈值为 100000 tokens，可在 `.env` 配置。阶段一最多 20 轮、300 秒。阶段二每次最多 4 轮、300 秒，文档校验失败时总计最多尝试 3 次。
+- 阶段一首次查询轨迹时为当前任务打开一个 PostgreSQL 专用会话，结束时释放。普通查询的可滚动游标只保存排序后的事件 ID，分组查询保存聚合行。提交事务后仍要使用同一数据库会话。Compose 通过 `DEVCONTEXT_WORKER_TEMP_FILE_LIMIT` 限制每个 Worker 数据库进程的临时文件总量，默认 128 MB，包含排序和游标文件。超限会报错，需缩小查询范围。自管 PostgreSQL 可由管理员在数据库角色上设置 `temp_file_limit`，并移除 Compose 的 `PGOPTIONS` 覆盖。
 - API 与 Worker 默认先读取单库容量，再读取组织设置。只有显式设置 `DEVCONTEXT_KNOWLEDGE_BYTES` 时才统一覆盖这两项。
 - 轨迹可能含有敏感业务信息。上线前应确认采集范围、存储权限和模型使用范围。知识写入时的凭据检查不代表原始轨迹已经脱敏。
 

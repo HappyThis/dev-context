@@ -13,10 +13,11 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, ValidationError
-from . import releases
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
+from . import releases
+from .analysis_knowledge import shared_baselines
 from .core import (
     ACTIVE_RUN_STATUSES,
     KNOWLEDGE_CATEGORIES,
@@ -40,7 +41,6 @@ from .core import (
     git_dir,
     is_archive_path,
     is_global_remote,
-    knowledge_limit,
     migrate_published_knowledge,
     normalize_remote,
     pending_trace_stats,
@@ -1510,9 +1510,10 @@ def analyze(id: UUID, u=Depends(customer)):
         generation = p["generation"] + 1
         c.execute("UPDATE projects SET generation=%s WHERE id=%s", (generation, id))
         return c.execute(
-            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,kind,actor)
-               VALUES(%s,%s,%s,%s,%s,%s,'queued','analysis',%s) RETURNING id,status""",
-            (uuid4(), id, generation, p["head"], start, end, u["id"]),
+            """INSERT INTO runs(id,project,generation,baseline,start_seq,end_seq,status,kind,actor,agent_config)
+               VALUES(%s,%s,%s,%s,%s,%s,'queued','analysis',%s,%s) RETURNING id,status""",
+            (uuid4(), id, generation, p["head"], start, end, u["id"],
+             Jsonb({"shared_baselines": shared_baselines(c, u["org"], u["id"])})),
         ).fetchone()
 
 
@@ -1531,6 +1532,9 @@ def scoped_run(c, run, org, actor):
 def report(run: UUID, u=Depends(customer)):
     with connect() as c:
         row = scoped_run(c, run, u["org"], u["id"])
+        # Other project reviewers need not have access to the initiator's shared libraries.
+        if row["agent_config"]:
+            row["agent_config"].pop("shared_baselines", None)
         row["event_count"] = c.execute(
             "SELECT count(*) AS n FROM event_projects WHERE project=%s AND seq>%s AND seq<=%s",
             (row["project"], row["start_seq"], row["end_seq"]),

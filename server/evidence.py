@@ -1,10 +1,15 @@
 """Task-scoped evidence reads: Layer 0 bootstrap, structured trace DSL, verbatim reader, and Git knowledge."""
 
 import json
-import re
 from functools import cached_property
-from pathlib import PurePosixPath
+from threading import Lock
 
+from .analysis_knowledge import (
+    read_page,
+    readable_shared_libraries,
+    search_page,
+    shared_baselines,
+)
 from .core import (
     KNOWLEDGE_CATEGORIES,
     active_knowledge_bytes,
@@ -13,28 +18,22 @@ from .core import (
     connect,
     extract_doc_meta,
     file_at,
-    file_revision_details,
     files_at,
+    is_archive_path,
     project_knowledge_limit,
-    revision_in_history,
-    valid_path,
+    valid_knowledge_path,
+    valid_shared_remote,
 )
+from .trace_cursor import TraceCursors
+from .trace_excerpt import generate_excerpt
 
 
-class AccessRevoked(Exception):
+class AccessRevoked(PermissionError):
     pass
 
 
 def event_text(value):
     return json.dumps(value, ensure_ascii=False, default=str)
-
-
-def markdown_headings(text, limit=6):
-    return [
-        line.strip()[:80]
-        for line in text.splitlines()
-        if line.startswith(("# ", "## "))
-    ][:limit]
 
 
 def head_tail(text, limit=120):
@@ -43,97 +42,6 @@ def head_tail(text, limit=120):
     head = int(limit * 0.6)
     tail = max(10, limit - head - 3)
     return text[:head].rstrip() + " … " + text[-tail:].lstrip()
-
-
-def extract_heading_section(text, heading):
-    target = heading.strip().lstrip("#").strip().casefold()
-    if not target:
-        return None
-    lines = text.splitlines(keepends=True)
-    start_idx = None
-    start_level = None
-    for idx, line in enumerate(lines):
-        match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
-        if not match:
-            continue
-        level = len(match.group(1))
-        title = match.group(2).strip().casefold()
-        if start_idx is None:
-            if title == target or target in title:
-                start_idx = idx
-                start_level = level
-        elif level <= start_level:
-            return "".join(lines[start_idx:idx])
-    if start_idx is not None:
-        return "".join(lines[start_idx:])
-    return None
-
-
-def find_text_windows(text, query, offset=0, max_chars=3500, max_windows=5):
-    start_from = max(0, min(len(text), offset))
-    haystack = text.casefold()
-    raw_query = query.strip().casefold()
-    if not raw_query:
-        return {"total_matches": 0, "matches": [], "next_offset": None}
-
-    def locate(needle):
-        positions = []
-        pos = haystack.find(needle, start_from)
-        while pos >= 0:
-            positions.append((pos, len(needle)))
-            pos = haystack.find(needle, pos + max(1, len(needle)))
-            if len(positions) >= 200:
-                break
-        return positions
-
-    hits = locate(raw_query)
-    if not hits:
-        terms = [t for t in raw_query.split() if t]
-        if len(terms) > 1:
-            combined = []
-            for term in terms:
-                combined.extend(locate(term))
-            combined.sort(key=lambda item: item[0])
-            hits = combined
-
-    if not hits:
-        return {"total_matches": 0, "matches": [], "next_offset": None}
-
-    # Expand and merge overlapping windows.
-    intervals = []
-    for pos, length in hits:
-        win_start = max(0, pos - 300)
-        win_end = min(len(text), pos + length + 400)
-        if intervals and win_start <= intervals[-1][1]:
-            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], win_end))
-        else:
-            intervals.append((win_start, win_end))
-
-    packed = []
-    used = 0
-    for win_start, win_end in intervals:
-        if len(packed) >= max_windows:
-            break
-        snippet = text[win_start:win_end]
-        if used + len(snippet) > max_chars:
-            remaining = max_chars - used
-            if remaining < 120:
-                break
-            win_end = win_start + remaining
-            snippet = text[win_start:win_end]
-        packed.append(
-            {"start_offset": win_start, "end_offset": win_end, "text": snippet}
-        )
-        used += len(snippet)
-
-    next_offset = None
-    if len(packed) < len(intervals) and packed:
-        next_offset = packed[-1]["end_offset"]
-    return {
-        "total_matches": len(hits),
-        "matches": packed,
-        "next_offset": next_offset,
-    }
 
 
 def slice_text(text, offset=0, max_chars=3500):
@@ -195,19 +103,27 @@ class Evidence:
             project = db.execute(
                 "SELECT org,remote,kind,byte_limit FROM projects WHERE id=%s", (self.project,)
             ).fetchone()
-            self.company = (
-                db.execute(
-                    "SELECT id,head,default_access FROM projects WHERE org=%s AND remote='@environment'",
-                    (project["org"],),
-                ).fetchone()
-                if project
-                else None
-            )
-            self.limit_bytes = project_knowledge_limit(db, project) if project else None
-        if project is None:
-            raise AccessRevoked("项目不存在")
-        self.org = project["org"]
-        self.remote = project["remote"]
+            if project is None:
+                raise AccessRevoked("项目不存在")
+            self.org = project["org"]
+            self.remote = project["remote"]
+            self.limit_bytes = project_knowledge_limit(db, project)
+            # Pre-upgrade jobs have no snapshot yet. An empty snapshot is intentional.
+            self.shared_baselines = (run.get("agent_config") or {}).get("shared_baselines")
+            if self.shared_baselines is None:
+                self.shared_baselines = shared_baselines(db, self.org, run["actor"])
+            self.archive_reasons = {
+                row["path"]: row["reason"]
+                for row in db.execute(
+                    "SELECT path, reason FROM knowledge_archives WHERE project=%s", (self.project,)
+                )
+            }
+        self._shared_cache = {}
+        self._shared_lock = Lock()
+        self._cursors = TraceCursors()
+
+    def close(self):
+        self._cursors.close()
 
     def require_access(self, db):
         actor = self.run["actor"]
@@ -238,27 +154,23 @@ class Evidence:
     def documents(self):
         return files_at(self.project, self.baseline)
 
-    def knowledge_scope(self, db, library, historical=False, revision=None):
-        self.require_access(db)
-        if library == "target" or self.remote == "@environment":
-            return self.project, self.baseline
-        if not self.company:
-            raise ValueError("组织共享知识库不存在")
-        if self.run["actor"] is not None:
-            grant = db.execute(
-                """SELECT CASE WHEN a.org_role='org_admin' THEN 'approve' ELSE coalesce(r.role, %s) END AS role
-                     FROM accounts a
-                     LEFT JOIN reviewers r ON r.project=%s AND r.account=a.id
-                    WHERE a.id=%s AND a.org=%s""",
-                (self.company.get("default_access", "read"), self.company["id"], self.run["actor"], self.org),
-            ).fetchone()
-            role = grant["role"] if grant else "none"
-            if role == "none" or (
-                (historical or revision not in (None, self.company["head"]))
-                and role == "read"
-            ):
-                raise AccessRevoked("没有此组织知识版本的读取权限")
-        return self.company["id"], self.company["head"]
+    def _shared_scope(self, db):
+        # Never grant new scope mid-run or serve cached content after revocation.
+        return {
+            row["remote"]: row["id"]
+            for row in readable_shared_libraries(db, self.org, self.run["actor"])
+            if str(row["id"]) in self.shared_baselines
+        }
+
+    def _shared_documents(self, library_id):
+        with self._shared_lock:
+            if library_id not in self._shared_cache:
+                docs = files_at(library_id, self.shared_baselines[str(library_id)])
+                self._shared_cache[library_id] = {
+                    path: text for path, text in docs.items()
+                    if valid_knowledge_path(path, is_global=True) and not is_archive_path(path)
+                }
+            return self._shared_cache[library_id]
 
     def bootstrap_brief(self, max_chars=6000):
         """Build deterministic Layer 0 brief: task bounds, capacity gauge, session map, knowledge outline."""
@@ -296,21 +208,18 @@ class Evidence:
                 params,
             ).fetchone()["n"]
 
-            company_outline = []
-            if self.company and self.remote != "@environment":
-                try:
-                    cid, chead = self.knowledge_scope(db, "company")
-                    cdocs = files_at(cid, chead)
-                    company_outline = [
-                        {
-                            "path": item["path"],
-                            "name": item["name"],
-                            "description": item["description"],
-                        }
-                        for item in build_manifest(cdocs, is_global=True)[:20]
-                    ]
-                except (AccessRevoked, ValueError):
-                    company_outline = []
+            shared = self._shared_scope(db)
+
+        shared_outline = []
+        for slug, library_id in shared.items():
+            if len(shared_outline) >= 20:
+                break
+            docs = self._shared_documents(library_id)
+            for path in sorted(docs)[:20 - len(shared_outline)]:
+                meta = extract_doc_meta(path, docs[path])
+                shared_outline.append(
+                    {"path": f"{slug}/{path}", "name": meta["name"], "description": meta["description"]}
+                )
 
         docs = self.documents
         used_bytes = active_knowledge_bytes(docs, is_global=False)
@@ -357,7 +266,7 @@ class Evidence:
             "knowledge_outline": {
                 "target_active": target_outline,
                 "target_archive": archive_outline,
-                "company": company_outline,
+                "shared": shared_outline,
             },
             "sessions": [],
         }
@@ -390,12 +299,12 @@ class Evidence:
 
     def _compile_where(self, conditions):
         if not conditions:
-            return [], [], {}
+            return [], [], ()
         if len(conditions) > 10:
             raise ValueError("单次查询最多 10 个过滤条件")
         clauses = []
         params = []
-        highlight_terms = {}
+        keywords = []
         for cond in conditions:
             field = cond["field"]
             op = cond["op"]
@@ -403,6 +312,8 @@ class Evidence:
             if field not in TRACE_WHERE_FIELDS:
                 raise ValueError(f"不支持的查询字段: {field}")
             col = TRACE_WHERE_FIELDS[field]
+            if op.startswith("contains") and (field in NUMERIC_FIELDS or field == "occurred_at"):
+                raise ValueError(f"字段 {field} 不支持文本匹配")
             if op == "eq":
                 clauses.append(f"{col}=%s")
                 params.append(value)
@@ -425,350 +336,223 @@ class Evidence:
                     raise ValueError("contains 条件需要非空字符串")
                 clauses.append(f"strpos(lower({col}), lower(%s))>0")
                 params.append(value.strip())
-                highlight_terms.setdefault(field, value.strip())
-            elif op == "contains_all":
+                keywords.append(value.strip())
+            elif op in ("contains_all", "contains_any"):
                 terms = (
                     [t.strip() for t in value if isinstance(t, str) and t.strip()]
                     if isinstance(value, list)
-                    else [t for t in str(value).split() if t]
+                    else str(value).split()
                 )
                 if not terms or len(terms) > 8:
-                    raise ValueError("contains_all 需要 1-8 个关键词")
-                sub = []
-                for term in terms:
-                    sub.append(f"strpos(lower({col}), lower(%s))>0")
-                    params.append(term)
-                clauses.append("(" + " AND ".join(sub) + ")")
-                highlight_terms.setdefault(field, terms[0])
-            elif op == "contains_any":
-                terms = (
-                    [t.strip() for t in value if isinstance(t, str) and t.strip()]
-                    if isinstance(value, list)
-                    else [t for t in str(value).split() if t]
-                )
-                if not terms or len(terms) > 8:
-                    raise ValueError("contains_any 需要 1-8 个关键词")
-                sub = []
-                for term in terms:
-                    sub.append(f"strpos(lower({col}), lower(%s))>0")
-                    params.append(term)
-                clauses.append("(" + " OR ".join(sub) + ")")
-                highlight_terms.setdefault(field, terms[0])
+                    raise ValueError(f"{op} 需要 1-8 个关键词")
+                joiner = " AND " if op == "contains_all" else " OR "
+                comparison = f"strpos(lower({col}), lower(%s))>0"
+                clauses.append("(" + joiner.join([comparison] * len(terms)) + ")")
+                params.extend(terms)
+                keywords.extend(terms)
             else:
                 raise ValueError(f"不支持的运算符: {op}")
-        return clauses, params, highlight_terms
+        return clauses, params, tuple(dict.fromkeys(keywords))
 
-    def query_traces(
-        self,
-        source="window_events",
-        select=None,
-        where=None,
-        group_by=None,
-        order_by="seq asc",
-        limit=20,
-        after_seq=None,
-        before_seq=None,
-        max_chars=8000,
-    ):
+    def _open_query(self, db, source, where, group_by, order_by, select):
         if source not in ("window_events", "history_events"):
             raise ValueError("source 须为 window_events 或 history_events")
-        if after_seq is not None and before_seq is not None:
-            raise ValueError("after_seq 与 before_seq 不能同时使用")
-        limit = max(1, min(50, int(limit)))
-        max_chars = max(500, min(8000, int(max_chars)))
-
         scope = "window" if source == "window_events" else "history"
-        scope_clauses, scope_params = self.event_scope(scope)
-        user_clauses, user_params, highlight_terms = self._compile_where(where or [])
-
-        # Parenthesize scope and DSL filters strictly so OR cannot escape tenant/project scope.
-        all_clauses = ["(" + " AND ".join(scope_clauses) + ")"]
-        all_params = list(scope_params)
-        if user_clauses:
-            all_clauses.append("(" + " AND ".join(user_clauses) + ")")
-            all_params.extend(user_params)
-        if after_seq is not None:
-            all_clauses.append("e.seq>%s")
-            all_params.append(after_seq)
-        if before_seq is not None:
-            all_clauses.append("e.seq<%s")
-            all_params.append(before_seq)
-        where_sql = " AND ".join(all_clauses)
-
-        with connect() as db:
-            db.execute("SET TRANSACTION READ ONLY")
-            db.execute("SET LOCAL statement_timeout = '3000ms'")
-            self.require_access(db)
-
-            if group_by is not None:
-                if group_by not in TRACE_GROUP_FIELDS:
-                    raise ValueError(f"不支持的分组字段: {group_by}")
-                gcol = TRACE_GROUP_FIELDS[group_by]
-                rows = db.execute(
-                    f"""SELECT {gcol} AS group_value,
-                               count(*) AS event_count,
-                               min(e.seq) AS first_seq,
-                               max(e.seq) AS last_seq,
-                               min(e.occurred_at) AS first_at,
-                               max(e.occurred_at) AS last_at
-                        FROM events e
-                        WHERE {where_sql}
-                        GROUP BY {gcol}
-                        ORDER BY max(e.seq) DESC
-                        LIMIT %s""",
-                    (*all_params, limit + 1),
-                ).fetchall()
-                has_more = len(rows) > limit
-                return {
-                    "source": source,
-                    "group_by": group_by,
-                    "rows": rows[:limit],
-                    "has_more": has_more,
-                    "truncated": False,
-                }
-
+        clauses, params = self.event_scope(scope)
+        filters, values, keywords = self._compile_where(where)
+        where_sql = " AND ".join(clauses + filters)
+        if group_by is not None:
+            if group_by not in TRACE_GROUP_FIELDS:
+                raise ValueError(f"不支持的分组字段: {group_by}")
+            # Each group is one result row. Only retain aggregate values.
+            col = TRACE_GROUP_FIELDS[group_by]
+            sql = f"""SELECT {col} AS group_value, count(*) AS event_count,
+                             min(e.seq) AS first_seq, max(e.seq) AS last_seq,
+                             min(e.occurred_at) AS first_at, max(e.occurred_at) AS last_at
+                      FROM events e WHERE {where_sql}
+                      GROUP BY {col} ORDER BY max(e.seq) DESC"""
+        else:
             order_key = (order_by or "seq asc").strip().lower()
             if order_key not in TRACE_ORDER_FIELDS:
                 raise ValueError(f"不支持的排序方式: {order_by}")
-            order_sql = TRACE_ORDER_FIELDS[order_key]
-            if before_seq is not None and order_key == "seq asc":
-                order_sql = "e.seq DESC"
+            sql = f"SELECT e.seq FROM events e WHERE {where_sql} ORDER BY {TRACE_ORDER_FIELDS[order_key]}"
+        return self._cursors.create(
+            db, sql, params + values, source=source, group_by=group_by, keywords=keywords, select=select
+        )
 
-            requested = select or ["seq", "session_id", "kind", "tool_name", "body_chars", "prompt", "last_assistant_message"]
-            if len(requested) > 12:
-                raise ValueError("单次最多选择 12 个字段")
-            select_exprs = []
-            select_params = []
-            selected_text_fields = []
-            seen = set()
-            # Always include seq so the agent has a stable handle and pagination cursor.
-            fields_to_build = ["seq", *[f for f in requested if f != "seq"]]
-            for field in fields_to_build:
-                if field in seen:
-                    continue
-                seen.add(field)
-                if field in TRACE_META_FIELDS:
-                    select_exprs.append(f"{TRACE_META_FIELDS[field]} AS {field}")
-                elif field in TRACE_TEXT_FIELDS:
-                    col = TRACE_TEXT_FIELDS[field]
-                    term = highlight_terms.get(field) or highlight_terms.get("text")
-                    if term:
-                        select_exprs.append(
-                            f"substr({col}, greatest(1, strpos(lower({col}), lower(%s)) - 90), 300) AS {field}"
-                        )
-                        select_params.append(term)
-                    else:
-                        select_exprs.append(f"left({col}, 300) AS {field}")
-                    select_exprs.append(f"length({col}) AS _len_{field}")
-                    selected_text_fields.append(field)
-                else:
-                    raise ValueError(f"不支持的输出字段: {field}")
+    @staticmethod
+    def _projection(select):
+        # Text fields now request a single excerpt across the entire body.
+        if not select:
+            return ("seq", "session_id", "kind", "excerpt")
+        fields = ["seq"]
+        for field in select:
+            if field in TRACE_TEXT_FIELDS:
+                field = "excerpt"
+            if field not in TRACE_META_FIELDS and field != "excerpt":
+                raise ValueError(f"不支持的输出字段: {field}")
+            if field not in fields:
+                fields.append(field)
+        return tuple(fields)
 
-            total_matched = db.execute(
-                f"SELECT count(*) AS n FROM events e WHERE {where_sql}",
-                all_params,
-            ).fetchone()["n"]
+    def _page_events(self, db, ids, select, source):
+        fields = [f"{TRACE_META_FIELDS[k]} AS {k}" for k in select if k != "excerpt"]
+        if "excerpt" in select:
+            fields.append("e.body::text AS _text")
+        clauses, params = self.event_scope("window" if source == "window_events" else "history")
+        rows = db.execute(
+            f"""SELECT {", ".join(fields)}
+                FROM unnest(%s::bigint[]) WITH ORDINALITY AS page(seq, pos)
+                JOIN events e ON e.seq = page.seq
+                WHERE {" AND ".join(clauses)} ORDER BY page.pos""",
+            [ids, *params],
+        ).fetchall()
+        if len(rows) != len(ids):
+            raise ValueError("部分事件已不可读取，请重新查询")
+        return rows
 
-            raw_rows = db.execute(
-                f"SELECT {', '.join(select_exprs)} FROM events e WHERE {where_sql} ORDER BY {order_sql} LIMIT %s",
-                (*select_params, *all_params, limit + 1),
-            ).fetchall()
-
-        has_more_sql = len(raw_rows) > limit
-        candidates = raw_rows[:limit]
-        if before_seq is not None and order_key == "seq asc":
-            candidates.reverse()
-
-        packed = []
-        budget_used = 0
-        budget_truncated = False
-        for row in candidates:
-            item = {}
-            for k, v in row.items():
-                if k.startswith("_len_"):
-                    continue
-                if k in selected_text_fields:
-                    orig_len = int(row.get(f"_len_{k}") or 0)
-                    text_val = v or ""
-                    if orig_len > len(text_val):
-                        text_val = f"{text_val} …[truncated, total {orig_len} chars]"
-                    if text_val:
-                        item[k] = text_val
-                else:
-                    if v is not None:
-                        item[k] = v
-            size = len(event_text(item)) + 2
-            if budget_used + size > max_chars and packed:
-                budget_truncated = True
-                break
-            packed.append(item)
-            budget_used += size
-
-        has_more = has_more_sql or budget_truncated
-        next_cursor = None
-        if has_more and packed:
-            if before_seq is not None:
-                next_cursor = {"before_seq": packed[0]["seq"]}
-            elif order_key == "seq desc":
-                next_cursor = {"before_seq": packed[-1]["seq"]}
+    def query_traces(
+        self,
+        source=None,
+        select=None,
+        where=None,
+        group_by=None,
+        order_by=None,
+        limit=20,
+        cursor=None,
+        offset=0,
+        excerpt_chars=300,
+        max_chars=8000,
+    ):
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset 必须是非负整数")
+        if cursor is not None and (source is not None or where or group_by is not None or order_by is not None):
+            raise ValueError("续读游标时请省略查询条件、数据源、分组和排序，修改条件需新建查询")
+        limit = max(1, min(50, int(limit)))
+        max_chars = max(500, min(8000, int(max_chars)))
+        excerpt_chars = max(80, min(1000, int(excerpt_chars)))
+        projection = self._projection(select)
+        with self._cursors.session() as db:
+            self.require_access(db)
+            if cursor is None:
+                query = self._open_query(db, source or "window_events", where, group_by, order_by, projection)
+                if query is None:
+                    return {"cursor": None, "total": 0, "next_offset": None, "rows": []}
+                # Materialization can take time. Verify access again before delivery.
+                self.require_access(db)
             else:
-                next_cursor = {"after_seq": packed[-1]["seq"]}
+                query = self._cursors.get(cursor)
+                if select is None:
+                    projection = query.select
+            rows = query.fetch(db, offset, limit)
+            if rows and query.group_by is None:
+                rows = self._page_events(db, [row["seq"] for row in rows], projection, query.source)
 
-        return {
-            "source": source,
-            "rows": packed,
-            "total_matched": int(total_matched),
-            "has_more": has_more,
-            "next_cursor": next_cursor,
-            "truncated": budget_truncated,
-        }
+        return self._pack_page(query, rows, offset, excerpt_chars, max_chars)
 
-    def trace(self, seq):
+    @staticmethod
+    def _pack_page(query, rows, offset, excerpt_chars, max_chars):
+        result = {"cursor": query.name, "total": query.total, "next_offset": None, "rows": []}
+        items = result["rows"]
+        # event_text uses JSON's default ", " array separator. Account for the
+        # envelope once and for the actual next_offset and escaping on each row.
+        used = len(event_text(result)) - len("null")
+        for row in rows:
+            text = row.pop("_text", None)
+            item = {k: v for k, v in row.items() if v is not None}
+            next_offset = offset + len(items) + 1
+            next_offset = next_offset if next_offset < query.total else None
+            remaining = max_chars - used - len(event_text(next_offset))
+            budget = excerpt_chars
+            while True:
+                if text is not None:
+                    item.update(generate_excerpt(text, query.keywords, max_chars=budget, radius=50))
+                size = len(event_text(item)) + (2 if items else 0)
+                if size <= remaining:
+                    break
+                if items:
+                    return result
+                # Rebuild only an oversized first row, never slice a finished excerpt.
+                if text is None or budget <= 16:
+                    raise ValueError("单条记录超过返回预算，请减少 select 字段或关键词，或增大 max_chars")
+                budget = max(16, budget // 2)
+            items.append(item)
+            used += size
+            result["next_offset"] = next_offset
+        return result
+
+    def _event(self, seq, *, field=None):
         clauses, params = self.event_scope()
-        with connect() as db:
+        with self._cursors.session() as db:
             self.require_access(db)
             row = db.execute(
-                "SELECT e.seq,e.kind,e.session_id,e.occurred_at,e.body FROM events e WHERE "
-                + " AND ".join(clauses)
-                + " AND e.seq=%s",
-                (*params, seq),
+                """SELECT e.seq,e.kind,e.session_id,e.occurred_at,
+                          CASE WHEN %s::text IS NULL THEN e.body::text ELSE e.body->>%s::text END AS content
+                   FROM events e WHERE """ + " AND ".join(clauses) + " AND e.seq=%s",
+                [field, field, *params, seq],
             ).fetchone()
         if row is None:
             raise ValueError("事件不在授权快照中")
+        if row["content"] is None:
+            raise ValueError(f"事件 {seq} 不包含可读取字段 {field}")
         return row
 
-    def read_trace_event(self, seq, field=None, query=None, offset=0, max_chars=3500):
-        row = self.trace(seq)
-        body = row.pop("body")
-        field_chars = {
-            k: len(v if isinstance(v, str) else event_text(v))
-            for k, v in body.items()
-        }
+    def trace(self, seq):
+        row = self._event(seq)
+        row["body"] = json.loads(row.pop("content"))
+        return row
+
+    def read_trace_event(self, seq, field=None, keywords=None, occurrences=None, offset=0, max_chars=3500):
+        if keywords and offset:
+            raise ValueError("关键词模式使用 occurrences 定位，原文模式使用 offset")
+        if occurrences is not None and not keywords:
+            raise ValueError("指定 occurrences 时必须提供 keywords")
+        row = self._event(seq, field=field)
+        text = row.pop("content")
         if field is not None:
-            if field not in body:
-                raise ValueError(f"事件 {seq} 不包含字段 {field}，可用字段: {sorted(body)}")
-            raw = body[field]
-            text = raw if isinstance(raw, str) else event_text(raw)
-        else:
-            text = event_text(body)
-
-        base = {
-            "seq": row["seq"],
-            "kind": row["kind"],
-            "session_id": row["session_id"],
-            "occurred_at": row["occurred_at"],
-            "field": field,
-            "field_chars": field_chars,
-            "total_chars": len(text),
-        }
-        if query:
-            return base | {"query": query} | find_text_windows(text, query, offset=offset, max_chars=max_chars)
-        return base | slice_text(text, offset=offset, max_chars=max_chars)
-
-    def read_knowledge(
-        self,
-        path=None,
-        library="target",
-        view="active",
-        revision=None,
-        query=None,
-        heading=None,
-        offset=0,
-        max_chars=3500,
-    ):
-        if view not in ("active", "history"):
-            raise ValueError("view 须为 active 或 history")
-        if library not in ("target", "company"):
-            raise ValueError("library 须为 target 或 company")
-
-        with connect() as db:
-            project, baseline = self.knowledge_scope(
-                db, library, historical=(view == "history"), revision=revision
+            row["field"] = field
+        if keywords:
+            return row | generate_excerpt(
+                text, keywords, max_chars=max(200, min(3500, max_chars)), radius=300, occurrences=occurrences,
             )
+        return row | slice_text(text, offset=offset, max_chars=max_chars)
 
-        if view == "history":
-            if not path or not valid_path(path):
-                raise ValueError("查询历史版本时须指定有效的文档路径")
-            details = file_revision_details(project, baseline, path, limit=30)
-            start = max(0, int(offset))
-            chunk = details[start : start + 5]
-            rows = []
-            for entry in chunk:
-                doc = file_at(project, entry["revision"], path)
-                rows.append(
-                    {
-                        "revision": entry["revision"],
-                        "timestamp": entry["timestamp"],
-                        "subject": entry["subject"],
-                        "exists": doc is not None,
-                        "bytes": len(doc.encode("utf-8")) if doc is not None else 0,
-                        "excerpt": head_tail(doc, 260) if doc is not None else "",
-                    }
-                )
-            return {
-                "path": path,
-                "library": library,
-                "view": "history",
-                "total": len(details),
-                "rows": rows,
-                "next_offset": start + 5 if start + 5 < len(details) else None,
-            }
+    def _knowledge_documents(self, shared):
+        for path, text in self.documents.items():
+            if valid_knowledge_path(path, allow_archive=True):
+                yield path, text, self.archive_reasons.get(path, "")
+        for slug, library_id in shared.items():
+            for path, text in self._shared_documents(library_id).items():
+                yield f"{slug}/{path}", text, ""
 
-        # Mode B: Search/list active knowledge documents when path is omitted.
-        if not path:
-            docs = self.documents if project == self.project else files_at(project, baseline)
-            terms = [t for t in (query or "").casefold().split() if t]
-            hits = []
-            for doc_path, text in sorted(docs.items()):
-                if PurePosixPath(doc_path).name == "index.md":
-                    continue
-                haystack = (doc_path + "\n" + text).casefold()
-                if terms and not all(term in haystack for term in terms):
-                    continue
-                if terms:
-                    pos = text.casefold().find(terms[0])
-                    start = max(0, pos - 90) if pos >= 0 else 0
-                    excerpt = text[start : start + 300]
-                else:
-                    excerpt = head_tail(text, 260)
-                hits.append(
-                    {
-                        "path": doc_path,
-                        "revision": baseline,
-                        "bytes": len(text.encode("utf-8")),
-                        "headings": markdown_headings(text),
-                        "excerpt": excerpt,
-                    }
-                )
-            start = max(0, int(offset))
-            return {
-                "library": library,
-                "view": "active",
-                "total": len(hits),
-                "rows": hits[start : start + 5],
-                "next_offset": start + 5 if start + 5 < len(hits) else None,
-            }
+    def query_knowledge(self, keywords: list[str], offset: int = 0):
+        with connect() as db:
+            self.require_access(db)
+            shared = self._shared_scope(db)
+        return search_page(self._knowledge_documents(shared), keywords, offset)
 
-        # Mode A: Read a specific knowledge document at baseline or historical revision.
-        target_rev = revision or baseline
-        if not valid_path(path) or not revision_in_history(project, target_rev, baseline):
-            raise ValueError("指定文档或版本不在项目知识基线中")
-        text = file_at(project, target_rev, path)
+    def read_knowledge(self, path: str, offset: int = 0):
+        slug, relative = "", path
+        if path.startswith("@"):
+            slug, _, relative = path.partition("/")
+            if not valid_shared_remote(slug) or is_archive_path(relative):
+                raise ValueError("无效的通用知识库路径")
+        if not valid_knowledge_path(relative, is_global=bool(slug), allow_archive=not slug):
+            raise ValueError("无效的知识文档路径")
+        with connect() as db:
+            self.require_access(db)
+            if slug:
+                library_id = self._shared_scope(db).get(slug)
+                if library_id is None:
+                    raise AccessRevoked("没有此通用知识库的读取权限")
+        if not slug:
+            text = self.documents.get(relative)
+        elif library_id in self._shared_cache:
+            text = self._shared_cache[library_id].get(relative)
+        else:
+            # A direct read outside the brief should not require loading the whole library.
+            head = self.shared_baselines[str(library_id)]
+            text = file_at(library_id, head, relative) if head else None
         if text is None:
-            raise ValueError("指定版本没有此文档")
-
-        result_base = {
-            "path": path,
-            "revision": target_rev,
-            "library": library,
-            "bytes": len(text.encode("utf-8")),
-            "headings": markdown_headings(text, limit=12),
-        }
-        if heading:
-            section = extract_heading_section(text, heading)
-            if section is None:
-                raise ValueError(f"文档中未找到标题: {heading}")
-            return result_base | {"heading": heading} | slice_text(section, offset=offset, max_chars=max_chars)
-        if query:
-            return result_base | {"query": query} | find_text_windows(text, query, offset=offset, max_chars=max_chars)
-        return result_base | slice_text(text, offset=offset, max_chars=max_chars)
+            raise ValueError("该快照中没有此知识文档")
+        return read_page(path, text, offset)

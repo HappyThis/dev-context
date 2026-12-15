@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import signal
 import time
+from contextlib import closing
 
 from agents import MaxTurnsExceeded
 from psycopg.types.json import Jsonb
@@ -100,14 +101,14 @@ def _claim_job():
 
 def _run_stage1(run, analyzer):
     try:
-        evidence = Evidence(run)
-        with connect() as db:
-            evidence.require_access(db)
-        record(run["id"], {"type": "agent.started", "kind": run["kind"]})
-        result = AgentResult.model_validate(analyzer(evidence))
-        if result.suggestions and not result.report_summary.strip():
-            raise ValueError("审批报告缺少摘要")
-        check(result.suggestions, evidence)
+        with closing(Evidence(run)) as evidence:
+            with connect() as db:
+                evidence.require_access(db)
+            record(run["id"], {"type": "agent.started", "kind": run["kind"]})
+            result = AgentResult.model_validate(analyzer(evidence))
+            if result.suggestions and not result.report_summary.strip():
+                raise ValueError("审批报告缺少摘要")
+            check(result.suggestions, evidence)
         suggestions = [item.model_dump() for item in result.suggestions]
         with connect() as db:
             evidence.require_access(db)

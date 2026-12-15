@@ -96,7 +96,7 @@ class AgentConfig:
     model: str
     reasoning: str
     compact_threshold: int
-    version: str = "4"
+    version: str = "6"
     max_turns: int = 20
     timeout_seconds: int = 300
     turn_char_budget: int = TURN_CHAR_BUDGET
@@ -216,7 +216,7 @@ def tool_error(args):
 @function_tool
 def query_traces(
     ctx: RunContextWrapper[Context],
-    source: Literal["window_events", "history_events"] = "window_events",
+    source: Literal["window_events", "history_events"] | None = None,
     select: list[
         Literal[
             "seq",
@@ -228,10 +228,7 @@ def query_traces(
             "agent_id",
             "tool_name",
             "body_chars",
-            "prompt",
-            "tool_input",
-            "tool_response",
-            "last_assistant_message",
+            "excerpt",
         ]
     ]
     | None = None,
@@ -239,13 +236,27 @@ def query_traces(
     group_by: Literal["session_id", "kind", "tool_name"] | None = None,
     order_by: Literal[
         "seq asc", "seq desc", "occurred_at asc", "occurred_at desc", "body_chars desc"
-    ] = "seq asc",
+    ] | None = None,
     limit: int = Field(default=20, ge=1, le=50),
-    after_seq: int | None = None,
-    before_seq: int | None = None,
+    cursor: str | None = None,
+    offset: int = Field(default=0, ge=0),
+    excerpt_chars: int = Field(default=300, ge=80, le=1000),
     max_chars: int = Field(default=8000, ge=500, le=8000),
 ) -> str:
-    """Filter, search, or group trace events via structured query. Text fields are truncated to 300 chars (centered on matches)."""
+    """Search traces. Returns cursor, exact total, next_offset (null at end), and rows.
+
+    Args:
+        source: Defaults to the new window. History includes all authorized events through the run cutoff.
+        select: Defaults to seq, session_id, kind and excerpt. Request excerpt for whole-body hits and text.
+        where: AND filters. Use seq comparisons to bound a range, or contains/contains_any/contains_all for literal terms.
+        group_by: Return aggregate rows and the number of groups instead of individual events.
+        order_by: Defaults to seq asc. Groups are sorted by last_seq descending.
+        cursor: Reuse a run-local result. Set source, where, order_by and group_by to null on reuse.
+        offset: Zero-based row position. Use next_offset as returned, including after a short page.
+        limit: Maximum rows, default 20.
+        excerpt_chars: Per-event excerpt budget including …[+N]… gaps, default 300.
+        max_chars: Serialized page budget including metadata, default 8000.
+    """
     state = ctx.context
     conditions = [item.model_dump() for item in where] if where else None
     results = state.evidence.query_traces(
@@ -255,8 +266,9 @@ def query_traces(
         group_by=group_by,
         order_by=order_by,
         limit=limit,
-        after_seq=after_seq,
-        before_seq=before_seq,
+        cursor=cursor,
+        offset=offset,
+        excerpt_chars=excerpt_chars,
         max_chars=max_chars,
     )
     seqs = [row["seq"] for row in results.get("rows", []) if "seq" in row]
@@ -264,12 +276,15 @@ def query_traces(
     state.log(
         "tool.completed",
         name="query_traces",
-        source=source,
+        source=source or ("cursor" if cursor else "window_events"),
+        cursor=results["cursor"],
+        offset=offset,
+        total=results["total"],
         count=len(results.get("rows", [])),
         events=seqs[:20],
         checked_total=state.events_checked,
     )
-    return state.apply_turn_budget(results, ref_hint=f"query_traces:{source}")
+    return state.apply_turn_budget(results, ref_hint=f"query_traces:{results['cursor']}:{offset}")
 
 
 @function_tool
@@ -280,14 +295,24 @@ def read_trace_event(
         "prompt", "tool_input", "tool_response", "last_assistant_message", "tool_name"
     ]
     | None = None,
-    query: str | None = None,
+    keywords: list[str] | None = None,
+    occurrences: list[int] | None = None,
     offset: int = 0,
     max_chars: int = Field(default=3500, ge=200, le=3500),
 ) -> str:
-    """Read exact verbatim text of one trace event by seq. Supports field projection, in-field keyword search, and negative offset from end."""
+    """Read one authorized event. Use continuous text for quotes and keyword excerpts for discovery.
+
+    Args:
+        seq: Event ID from query_traces.
+        field: Read a single field or the same serialized body as query_traces when null.
+        keywords: Literal terms. Return full-field hits and marked context windows instead of a continuous slice.
+        occurrences: Per-term matches to display, e.g. [1, 5, -1]. One-based, negative from end, default first.
+        offset: Character offset for continuous text (negative from end). Use 0 with keywords.
+        max_chars: Text or excerpt character budget, default 3500.
+    """
     state = ctx.context
     value = state.evidence.read_trace_event(
-        seq=seq, field=field, query=query, offset=offset, max_chars=max_chars
+        seq=seq, field=field, keywords=keywords, occurrences=occurrences, offset=offset, max_chars=max_chars
     )
     state.events_checked += 1
     state.log(
@@ -300,39 +325,42 @@ def read_trace_event(
     return state.apply_turn_budget(value, ref_hint=f"read_trace_event:{seq}")
 
 
-@function_tool
+# Keep offset optional in the tool schema. Only an oversized response needs it.
+@function_tool(strict_mode=False)
+def query_knowledge(
+    ctx: RunContextWrapper[Context],
+    keywords: list[str],
+    offset: int = 0,
+) -> str:
+    """Find documents matching any literal keyword in this project, its archive and readable shared libraries.
+
+    Args:
+        keywords: Search terms. Results include path, description, hits and excerpt.
+        offset: Only for continuation. Pass next_offset from the previous result with the same keywords.
+    """
+    state = ctx.context
+    result = state.evidence.query_knowledge(keywords, offset)
+    state.log("tool.completed", name="query_knowledge", count=len(result["rows"]), total=result["total"])
+    return state.apply_turn_budget(result, ref_hint="query_knowledge")
+
+
+@function_tool(strict_mode=False)
 def read_knowledge(
     ctx: RunContextWrapper[Context],
-    path: str | None = None,
-    library: Literal["target", "company"] = "target",
-    view: Literal["active", "history"] = "active",
-    revision: str | None = None,
-    query: str | None = None,
-    heading: str | None = None,
+    path: str,
     offset: int = 0,
-    max_chars: int = Field(default=3500, ge=200, le=3500),
 ) -> str:
-    """Search or read published knowledge and its Git revision history (no approval history). Omit path to search active docs; pass view='history' with path for past revisions."""
+    """Read the original Markdown at the run's frozen version. Only long documents need continuation.
+
+    Args:
+        path: Copy the exact path from the outline or search, including archive/ or @slug/ if present.
+        offset: Only for continuation. Pass next_offset from the previous result with the same path.
+    """
     state = ctx.context
-    value = state.evidence.read_knowledge(
-        path=path,
-        library=library,
-        view=view,
-        revision=revision,
-        query=query,
-        heading=heading,
-        offset=offset,
-        max_chars=max_chars,
-    )
-    state.log(
-        "tool.completed",
-        name="read_knowledge",
-        path=path,
-        view=view,
-        library=library,
-        revision=revision,
-    )
-    return state.apply_turn_budget(value, ref_hint=f"read_knowledge:{path or view}")
+    result = state.evidence.read_knowledge(path, offset)
+    # Progress is visible to other project reviewers who may not share library access.
+    state.log("tool.completed", name="read_knowledge", offset=offset)
+    return state.apply_turn_budget(result, ref_hint=f"read_knowledge:{path}")
 
 
 async def run_agent(evidence):
@@ -348,10 +376,7 @@ async def run_agent(evidence):
         db.execute(
             "UPDATE runs SET agent_config=%s,skill_sha256=%s WHERE id=%s",
             (
-                Jsonb(
-                    asdict(config)
-                    | {"company_baseline": evidence.company["head"] if evidence.company else None}
-                ),
+                Jsonb(asdict(config) | {"shared_baselines": evidence.shared_baselines}),
                 skill_sha256,
                 run["id"],
             ),
@@ -363,7 +388,7 @@ async def run_agent(evidence):
             instructions=instructions,
             output_type=AgentResult,
             model=OpenAIResponsesModel(config.model, client),
-            tools=[query_traces, read_trace_event, read_knowledge],
+            tools=[query_traces, read_trace_event, query_knowledge, read_knowledge],
             model_settings=ModelSettings(
                 reasoning=Reasoning(effort=config.reasoning),
                 store=False,

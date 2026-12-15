@@ -7,7 +7,7 @@ from openai import AsyncOpenAI
 
 from server import agent, core, worker
 from server.api import api
-from server.evidence import AccessRevoked, Evidence, extract_heading_section, find_text_windows, slice_text
+from server.evidence import AccessRevoked, Evidence, slice_text
 from test_pipeline import assign_reviewer, auth, decision, report, tenant
 
 
@@ -45,25 +45,24 @@ def test_offline_unit_suite_tools_budget_git_and_openapi(tmp_path, monkeypatch):
     third = json.loads(ctx.apply_turn_budget({"text": "c" * 200}, ref_hint="third"))
     assert "text" in third
 
-    # 4. Text window search, overlapping merge, negative tail offset, and heading extraction.
+    # 4. Trace tools retain negative character offsets. Knowledge tools need one argument each.
     big = ("pad " * 300) + "TARGET_ONE " + ("mid " * 20) + "TARGET_TWO " + ("end " * 300) + "TAIL_END"
-    win = find_text_windows(big, "TARGET_ONE", max_chars=2000)
-    assert win["total_matches"] == 1 and "TARGET_ONE" in win["matches"][0]["text"]
     tail = slice_text(big, offset=-50)
     assert tail["text"].endswith("TAIL_END") and tail["next_offset"] is None
-    sec = extract_heading_section("# Title\n\n## Alpha\nfoo\n\n## Beta\nbar\n", "Alpha")
-    assert "foo" in sec and "bar" not in sec
+    for tool, argument in ((agent.query_knowledge, "keywords"), (agent.read_knowledge, "path")):
+        assert tool.params_json_schema["required"] == [argument]
+        assert set(tool.params_json_schema["properties"]) == {argument, "offset"}
 
     # 5. Structured DSL compiler rejects unknown/injection fields and operators.
     dummy_ev = object.__new__(Evidence)
-    clauses, params, highlights = dummy_ev._compile_where(
+    clauses, params, keywords = dummy_ev._compile_where(
         [
             {"field": "kind", "op": "in", "value": ["UserPromptSubmit", "Stop"]},
             {"field": "prompt", "op": "contains_all", "value": ["prod", "domain"]},
         ]
     )
     assert len(clauses) == 2 and params == [["UserPromptSubmit", "Stop"], "prod", "domain"]
-    assert highlights["prompt"] == "prod"
+    assert keywords == ("prod", "domain")
     with pytest.raises(ValueError):
         dummy_ev._compile_where([{"field": "seq; DROP TABLE events", "op": "eq", "value": 1}])
 
@@ -140,7 +139,7 @@ def test_migration_003_simplifies_roles_and_supersedes_chat(client):
         assert db.execute("SELECT status FROM runs WHERE id=%s", (chat_run,)).fetchone()["status"] == "superseded"
 
 
-def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(client):
+def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_snapshot(client, request):
     admin = auth(client, "admin@localhost", "integration-password")
     org, user = tenant(client, admin, "dsl-test")
     repo = "https://example.test/team/orders.git"
@@ -182,6 +181,9 @@ def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(clien
     with core.connect() as db:
         run_row = db.execute("SELECT * FROM runs WHERE id=%s", (run_id,)).fetchone()
     ev = Evidence(run_row)
+    request.addfinalizer(ev.close)
+    page = ev.query_traces(select=["seq"])
+    assert page["rows"] == [{"seq": s1}, {"seq": s2}, {"seq": s3}]
 
     # 1. Layer 0 Bootstrap Brief
     brief = ev.bootstrap_brief()
@@ -192,7 +194,7 @@ def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(clien
     assert brief["capacity"]["used_bytes"] > 0 and brief["capacity"]["limit_bytes"] == 65536
     assert brief["knowledge_outline"]["target_active"][0]["path"] == "runtime/prod-ops.md"
     assert brief["knowledge_outline"]["target_active"][0]["name"] == "prod-ops"
-    assert brief["knowledge_outline"]["company"][0]["path"] == "infra/proxy.md"
+    assert brief["knowledge_outline"]["shared"][0]["path"] == "@environment/infra/proxy.md"
     assert "recent_rejections" not in brief
 
     # 2. Structured Query DSL (query_traces): filtering, grouping, anti-injection, strict scope lock
@@ -202,15 +204,16 @@ def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(clien
 
     matched = ev.query_traces(
         source="window_events",
-        select=["seq", "tool_name", "tool_response"],
+        select=["seq", "tool_name", "excerpt"],
         where=[
             {"field": "kind", "op": "eq", "value": "PostToolUse"},
             {"field": "tool_response", "op": "contains_all", "value": ["CRITICAL", "gateway-eu-1"]},
         ],
     )
     assert [row["seq"] for row in matched["rows"]] == [s2]
-    assert "gateway-eu-1" in matched["rows"][0]["tool_response"]
-    assert "truncated" in matched["rows"][0]["tool_response"]
+    assert "gateway-eu-1" in matched["rows"][0]["excerpt"]
+    assert "…[+" in matched["rows"][0]["excerpt"]
+    assert matched["rows"][0]["hits"] == {"CRITICAL": 1, "gateway-eu-1": 1}
 
     # Reject unknown / SQL-injection fields
     with pytest.raises(ValueError):
@@ -227,29 +230,27 @@ def test_layer0_brief_structured_dsl_verbatim_reader_and_knowledge_history(clien
     with pytest.raises(ValueError):
         ev.read_trace_event(s_other)
 
-    queried = ev.read_trace_event(s2, field="tool_response", query="gateway-eu-1")
-    assert queried["total_matches"] == 1
-    assert "CRITICAL: timeout at gateway-eu-1" in queried["matches"][0]["text"]
+    queried = ev.read_trace_event(s2, field="tool_response", keywords=["gateway-eu-1"])
+    assert queried["hits"] == {"gateway-eu-1": 1}
+    assert "CRITICAL: timeout at gateway-eu-1" in queried["excerpt"]
 
     tail = ev.read_trace_event(s2, field="tool_response", offset=-200)
     assert tail["text"].endswith("FINAL_ERROR_LINE")
 
-    # 4. Knowledge Reader (read_knowledge): heading section, search, historical Git revisions, company RBAC
-    sec = ev.read_knowledge(path="runtime/prod-ops.md", heading="Cluster")
-    assert "eu-west-1" in sec["text"] and "prod.orders.example.com" not in sec["text"]
-
-    hist = ev.read_knowledge(path="runtime/prod-ops.md", view="history")
-    assert hist["total"] == 2
-    old_ver = ev.read_knowledge(path="runtime/prod-ops.md", revision=rev1)
-    assert "old.example.com" in old_ver["text"]
-
-    company_search = ev.read_knowledge(library="company", query="corp proxy")
-    assert company_search["rows"][0]["path"] == "infra/proxy.md"
+    # 4. Only the pinned revision participates. Every returned path is directly readable.
+    assert ev.read_knowledge("runtime/prod-ops.md")["content"] == v2_md
+    assert ev.query_knowledge(["old.example.com"])["total"] == 0
+    company_search = ev.query_knowledge(["corp", "proxy"])
+    shared_path = company_search["rows"][0]["path"]
+    assert shared_path == "@environment/infra/proxy.md"
+    assert ev.read_knowledge(shared_path) == {"path": shared_path, "content": co_md}
     # Revoking access to company library immediately blocks company reads.
     account = client.get("/api/me", headers=user).json()["id"]
     client.put(f"/api/orgs/{org}/projects/{company}/access", headers=admin, json={"roles": {account: "none"}}).raise_for_status()
     with pytest.raises(AccessRevoked):
-        ev.read_knowledge(library="company", path="infra/proxy.md")
+        ev.read_knowledge(shared_path)
+    assert ev.query_knowledge(["corp", "proxy"])["total"] == 0
+    assert ev.bootstrap_brief()["knowledge_outline"]["shared"] == []
 
 
 def response_stream(turn, output):
@@ -294,7 +295,7 @@ def call(number, tool, arguments):
     }
 
 
-def test_sdk_parallel_3_tools_and_compaction(client, monkeypatch):
+def test_sdk_parallel_tools_and_compaction(client, monkeypatch):
     admin = auth(client, "admin@localhost", "integration-password")
     org, user = tenant(client, admin, "agent-sdk")
     repo = "https://example.test/team/agent.git"
@@ -302,6 +303,11 @@ def test_sdk_parallel_3_tools_and_compaction(client, monkeypatch):
     seq = add_trace(client, user, repo, "e1", quote)
     project = next(p["id"] for p in client.get("/api/projects", headers=user).json() if p["remote"].endswith("/agent"))
     assign_reviewer(client, admin, org, project, user)
+    doc_path = "runtime/entry.md"
+    md = "---\nname: entry\ndescription: 入口规范\n---\n\n# 入口\n对外域名均由网关配置。\n"
+    head = core.publish(project, "", {doc_path: md}, "Seed knowledge")
+    with core.connect() as db:
+        db.execute("UPDATE projects SET head=%s WHERE id=%s", (head, project))
     run = client.post(f"/api/projects/{project}/analyze", headers=user).json()["id"]
 
     request_bodies = []
@@ -330,14 +336,6 @@ def test_sdk_parallel_3_tools_and_compaction(client, monkeypatch):
             }
         ],
     }
-    emitted = [
-        [
-            call(1, "query_traces", {"source": "window_events", "limit": 10}),
-            call(2, "read_trace_event", {"seq": seq, "field": "prompt"}),
-        ],
-        [{"type": "compaction", "id": "cmp_test", "encrypted_content": "fixture"}, final],
-    ]
-
     def respond(request):
         body = json.loads(request.content)
         request_bodies.append(body)
@@ -346,14 +344,39 @@ def test_sdk_parallel_3_tools_and_compaction(client, monkeypatch):
         assert body["parallel_tool_calls"] is True
         assert body["context_management"] == [{"type": "compaction", "compact_threshold": 100_000}]
         tool_names = {tool["name"] for tool in body["tools"]}
-        assert tool_names == {"query_traces", "read_trace_event", "read_knowledge"}
+        assert tool_names == {"query_traces", "read_trace_event", "query_knowledge", "read_knowledge"}
         turn = len(request_bodies)
         if turn == 1:
             assert "# Skill: analyze-traces" in body["instructions"]
             assert "runtime" in body["instructions"]
+            where = [{"field": "prompt", "op": "contains_any", "value": ["absent", "domain"]}]
+            return response_stream(turn, [
+                call(1, "query_traces", {"source": "window_events", "where": where}),
+                call(2, "read_trace_event", {"seq": seq, "field": "prompt"}),
+                call(5, "query_knowledge", {"keywords": ["网关", "域名"]}),
+            ])
+        results = {
+            item["call_id"]: json.loads(item["output"])
+            for item in body["input"] if item.get("type") == "function_call_output"
+        }
         if turn == 2:
-            assert any(item.get("type") == "function_call_output" and quote in item["output"] for item in body["input"])
-        return response_stream(turn, emitted[turn - 1])
+            page = results["call_1"]
+            assert page["total"] == 1 and page["rows"][0]["hits"] == {"domain": 1}
+            assert results["call_2"]["text"] == quote
+            hit = results["call_5"]["rows"][0]
+            assert hit["path"] == doc_path and hit["hits"] == {"网关": 1, "域名": 1}
+            return response_stream(turn, [
+                call(3, "query_traces", {"cursor": page["cursor"], "offset": 0, "select": ["seq"]}),
+                call(4, "read_trace_event", {"seq": seq, "keywords": ["domain"], "occurrences": [-1]}),
+                call(6, "read_knowledge", {"path": hit["path"]}),
+            ])
+        assert turn == 3
+        assert results["call_3"]["rows"] == [{"seq": seq}]
+        assert results["call_4"]["hits"] == {"domain": 1}
+        assert results["call_6"] == {"path": doc_path, "content": md}
+        return response_stream(turn, [
+            {"type": "compaction", "id": "cmp_test", "encrypted_content": "fixture"}, final,
+        ])
 
     monkeypatch.setattr(
         agent,
@@ -366,7 +389,7 @@ def test_sdk_parallel_3_tools_and_compaction(client, monkeypatch):
         ),
     )
     assert worker.once()
-    assert len(request_bodies) == 2
+    assert len(request_bodies) == 3
     saved = client.get(f"/api/runs/{run}", headers=user).json()
     assert saved["status"] == "ready" and saved["suggestions"] == [proposal]
     events = client.get(f"/api/runs/{run}/events", headers=user).json()
